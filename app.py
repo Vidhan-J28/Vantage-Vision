@@ -13,6 +13,7 @@ from src.clip_search import (
 )
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 import base64
+import html
 import io
 import tempfile
 import json
@@ -98,949 +99,197 @@ def init_session_state():
 init_session_state()
 
 st.set_page_config(page_title='Vantage Vision' , page_icon='✨' , layout='wide')
-st.title("✨ Vantage Vision")
-st.caption("AI-powered visual search, refined.")
+CARDS = [
+    ("Analyze", "Upload your images or a whole folder. YOLOv11 scans every photo and detects its objects, with no manual tagging."),
+    ("Detect", "Detected objects and their counts are kept for your current session, ready to search right away."),
+    ("Search", "Describe what you want, pick object classes, or combine both to find the matching images."),
+    ("Review", "Browse results in a resizable grid with optional bounding boxes and highlighted matches."),
+]
+
+
+def stream_words(text):
+    """Wrap each word so CSS can reveal the words one by one while scrolling."""
+    return " ".join(
+        f'<span style="--i:{i}">{word}</span>' for i, word in enumerate(text.split())
+    )
+
+
 st.markdown("""
-<div class="how-it-works">
-<div class="step-card">
-<div class="step-num">1</div>
-<div class="step-title">Analyze</div>
-<div class="step-text">Upload your images or a whole folder. A YOLOv11 model scans every photo and detects the objects in it, no manual tagging needed.</div>
-</div>
-<div class="step-card">
-<div class="step-num">2</div>
-<div class="step-title">Detect</div>
-<div class="step-text">Detected objects and their counts are kept for your current session, ready to search right away.</div>
-</div>
-<div class="step-card">
-<div class="step-num">3</div>
-<div class="step-title">Search</div>
-<div class="step-text">Pick the classes you care about, choose "at least one" or "all", and instantly filter down to the matching images.</div>
-</div>
-<div class="step-card">
-<div class="step-num">4</div>
-<div class="step-title">Review</div>
-<div class="step-text">Browse results in a resizable grid with optional bounding boxes, and highlight only the classes you searched for.</div>
-</div>
-</div>
-""", unsafe_allow_html=True)
-
-# Custom CSS - dark olive and warm beige theme
-st.markdown(f"""
 <style>
+@import url('https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@600;700&family=Inter:wght@400;500;600&display=swap');
 
-/* ---------- Global background ---------- */
-:root {{
-    --olive-deep: #3E4D23;
-    --olive: #556B2F;
-    --olive-mid: #7A8A52;
-    --sage: #A7B48A;
-    --pale-sage: #D6E0C3;
-    --cream: #F6E7C6;
-    --cream-soft: #F2DBB0;
-    --gold: #E8C88B;
-    --tan: #D2A76A;
-    --brown: #8B6F4E;
-    --olive-bright: #D6E0C3;
-    --beige: #F6E7C6;
-    --muted-beige: #D6E0C3;
-    --surface: rgba(62, 77, 35, 0.52);
-    --border: rgba(167, 180, 138, 0.42);
-}}
-.stApp {{
-    background: var(--olive-deep);
+.stApp {
+    background:
+        radial-gradient(ellipse at 12% 0%, rgba(128, 0, 32, 0.45), transparent 50%),
+        radial-gradient(ellipse at 92% 25%, rgba(158, 42, 69, 0.25), transparent 45%),
+        radial-gradient(ellipse at 50% 110%, rgba(90, 10, 35, 0.45), transparent 55%),
+        #0e0508;
     background-attachment: fixed;
-}}
+    font-family: 'Inter', sans-serif;
+}
+header[data-testid="stHeader"] { background: transparent; }
+.block-container { max-width: 1180px; padding-top: 3.5rem; }
 
-/* Base text color + size inside main app */
-.stApp, .stApp p, .stApp span, .stApp label, .stMarkdown {{
-    color: var(--beige);
-    font-size: 17px;
-}}
-
-div[data-testid="stCaptionContainer"] {{
-    font-size: 16px !important;
-}}
-
-/* Title */
-h1, h1 span {{
-    background: linear-gradient(100deg, #D6E0C3, #F6E7C6 48%, #F2DBB0 72%, #D6E0C3);
-    background-size: 220% 100%;
-    animation: titleSheen 10s ease-in-out infinite alternate;
-    -webkit-background-clip: text;
-    -webkit-text-fill-color: transparent;
-    background-clip: text;
-    font-weight: 800;
-    font-size: 2.75rem !important;
-    letter-spacing: -0.5px;
-    padding-bottom: 4px;
-}}
-
-@keyframes titleSheen {{
-    from {{ background-position: 0% 50%; }}
-    to {{ background-position: 100% 50%; }}
-}}
-
-h2, h3, h4 {{
-    color: var(--olive-bright) !important;
-}}
-
-/* Main container adjustments */
-.st-emotion-cache-1v0mbdj {{
-    width: 100% !important;
-    height: 100% !important;
-}}
-
-/* Column container - critical for grid layout */
-.st-emotion-cache-1wrcr25 {{
-    max-width: none !important;
-    padding: 0 1rem !important;
-}}
-
-/* Individual column styling */
-.st-emotion-cache-1n76uvr {{
-    padding: 0.5rem !important;
-}}
-
-/* ---------- Glass panels: expanders / containers ---------- */
-div[data-testid="stExpander"] {{
-    background: linear-gradient(140deg, rgba(85, 107, 47, 0.42), rgba(62, 77, 35, 0.58));
-    backdrop-filter: blur(22px) saturate(125%);
-    -webkit-backdrop-filter: blur(22px) saturate(125%);
-    border: 1px solid rgba(167, 180, 138, 0.5);
-    border-radius: 18px;
-    box-shadow: 0 16px 42px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(246, 231, 198, 0.12);
-    transition: border-color 240ms ease, box-shadow 240ms ease, background 240ms ease;
-    margin-bottom: 1rem;
-}}
-
-div[data-testid="stExpander"]:hover {{
-    border-color: rgba(214, 224, 195, 0.7);
-    box-shadow: 0 18px 46px rgba(0, 0, 0, 0.38), 0 0 26px rgba(167, 180, 138, 0.12), inset 0 1px 0 rgba(246, 231, 198, 0.14);
-}}
-
-div[data-testid="stExpander"] summary {{
-    color: var(--beige) !important;
-    font-weight: 600;
-    justify-content: center;
-}}
-
-div[data-testid="stExpander"] label {{
-    width: 100%;
-    justify-content: center;
-    text-align: center;
-}}
-
-div[data-testid="stExpander"] [data-testid="stTextInput"] input {{
-    text-align: center;
-}}
-
-div[data-testid="stExpander"] [data-testid="stSelectbox"] [data-baseweb="select"] {{
-    justify-content: center;
-}}
-
-div[data-testid="stExpander"] [data-testid="stMarkdownContainer"] {{
-    text-align: center;
-}}
-
-/* ---------- Text inputs ---------- */
-div[data-testid="stTextInput"] input {{
-    background: linear-gradient(135deg, rgba(85, 107, 47, 0.78), rgba(62, 77, 35, 0.74)) !important;
-    border: 1px solid rgba(167, 180, 138, 0.62) !important;
-    border-radius: 12px !important;
-    color: var(--beige) !important;
-    backdrop-filter: blur(18px) saturate(125%);
-    -webkit-backdrop-filter: blur(18px) saturate(125%);
-    box-shadow: inset 0 1px 0 rgba(246, 231, 198, 0.12), 0 8px 20px rgba(0, 0, 0, 0.16);
-}}
-
-div[data-testid="stTextInput"] input:focus {{
-    border: 1px solid var(--olive-bright) !important;
-    background: linear-gradient(135deg, rgba(122, 138, 82, 0.92), rgba(85, 107, 47, 0.92)) !important;
-    box-shadow: 0 0 0 3px rgba(167, 180, 138, 0.24), 0 0 18px rgba(167, 180, 138, 0.2) !important;
-}}
-
-div[data-testid="stTextInput"] input::placeholder {{
-    color: var(--muted-beige) !important;
-    opacity: 0.72;
-}}
-
-/* ---------- Buttons ---------- */
-.stButton > button, .stDownloadButton > button {{
-    background: linear-gradient(135deg, rgba(246, 231, 198, 0.98), rgba(242, 219, 176, 0.96));
-    color: #3E4D23 !important;
-    border: 1px solid rgba(246, 231, 198, 0.9);
-    border-radius: 12px;
-    padding: 0.55rem 1.4rem;
-    font-weight: 600;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.28);
-    backdrop-filter: blur(18px) saturate(125%);
-    -webkit-backdrop-filter: blur(18px) saturate(125%);
-    text-shadow: 0 1px 0 rgba(255, 255, 255, 0.22);
-    transition: transform 180ms ease, box-shadow 180ms ease, background 180ms ease, border-color 180ms ease;
-}}
-
-.stButton > button span, .stDownloadButton > button span {{
-    color: #F6E7C6 !important;
-}}
-
-.stButton > button:hover, .stDownloadButton > button:hover {{
-    transform: translateY(-2px) scale(1.015);
-    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.4), 0 0 18px rgba(167, 180, 138, 0.2);
-    background: linear-gradient(135deg, rgba(85, 107, 47, 0.98), rgba(122, 138, 82, 0.96));
-    border: 1px solid rgba(214, 224, 195, 0.8);
-    color: var(--beige) !important;
-}}
-
-.stButton > button:active, .stDownloadButton > button:active {{
-    transform: translateY(0px) scale(0.985);
-}}
-
-.stButton > button:focus-visible, .stDownloadButton > button:focus-visible {{
-    outline: 2px solid var(--olive-bright) !important;
-    outline-offset: 3px;
-}}
-
-.stButton, .stDownloadButton {{
-    display: flex;
-    justify-content: center;
-}}
-
-/* ---------- Radio buttons ---------- */
-div[data-testid="stRadio"] > div {{
-    background: linear-gradient(135deg, rgba(85, 107, 47, 0.5), rgba(62, 77, 35, 0.62));
-    border-radius: 12px;
-    padding: 0.5rem 0.8rem;
-    border: 1px solid var(--border);
-    justify-content: center;
-    backdrop-filter: blur(18px) saturate(125%);
-    -webkit-backdrop-filter: blur(18px) saturate(125%);
-    box-shadow: inset 0 1px 0 rgba(246, 231, 198, 0.1), 0 10px 24px rgba(0, 0, 0, 0.18);
-}}
-
-div[data-testid="stRadio"] label {{
-    color: var(--beige) !important;
-}}
-
-/* ---------- Multiselect / Selectbox ---------- */
-div[data-testid="stMultiSelect"] > div, div[data-baseweb="select"] > div {{
-    background: linear-gradient(135deg, rgba(85, 107, 47, 0.66), rgba(62, 77, 35, 0.76)) !important;
-    border: 1px solid rgba(167, 180, 138, 0.54) !important;
-    border-radius: 12px !important;
-    color: var(--beige) !important;
-    backdrop-filter: blur(14px);
-    box-shadow: inset 0 1px 0 rgba(246, 231, 198, 0.1);
-}}
-
-div[data-baseweb="popover"] {{
-    background: rgba(62, 77, 35, 0.96) !important;
-    backdrop-filter: blur(20px);
-    border: 1px solid var(--border) !important;
-    border-radius: 12px !important;
-}}
-
-div[data-baseweb="popover"] li {{
-    color: var(--beige) !important;
-}}
-
-span[data-baseweb="tag"] {{
-    background: linear-gradient(135deg, #556B2F, #7A8A52) !important;
-    color: #F6E7C6 !important;
-    border-radius: 8px !important;
-}}
-
-/* ---------- Slider ---------- */
-div[data-testid="stSlider"] div[role="slider"] {{
-    background-color: #D6E0C3 !important;
-    box-shadow: 0 0 0 5px rgba(167, 180, 138, 0.3) !important;
-}}
-
-div[data-testid="stTickBar"] {{
-    background: transparent !important;
-}}
-
-/* ---------- Checkbox ---------- */
-div[data-testid="stCheckbox"] label span {{
-    border-color: var(--olive) !important;
-}}
-
-/* ---------- Alerts (success / warning / error) ---------- */
-div[data-testid="stAlert"] {{
-    border-radius: 12px;
-    background: rgba(85, 107, 47, 0.4) !important;
-    backdrop-filter: blur(18px) saturate(120%);
-    -webkit-backdrop-filter: blur(18px) saturate(120%);
-    border: 1px solid rgba(167, 180, 138, 0.48);
-    color: var(--beige) !important;
-}}
-
-header[data-testid="stHeader"] {{
-    background: transparent;
-}}
-
-div[data-testid="stProgress"] > div > div {{
-    background-color: #D6E0C3 !important;
-}}
-
-/* ---------- Image result cards (glassmorphism) ---------- */
-.image-card {{
-    border-radius: 18px;
-    overflow: hidden;
-    background: var(--surface);
-    backdrop-filter: blur(16px);
-    -webkit-backdrop-filter: blur(16px);
-    border: 1px solid rgba(167, 180, 138, 0.42);
-    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.4);
-    transition: transform 260ms cubic-bezier(.2,.8,.2,1), box-shadow 260ms ease, border-color 260ms ease;
-    margin-bottom: 20px;
-}}
-
-.image-card:hover {{
-    transform: translateY(-6px) scale(1.015);
-    box-shadow: 0 16px 34px rgba(0, 0, 0, 0.5), 0 0 22px rgba(143, 151, 77, 0.13);
-    border: 1px solid rgba(214, 224, 195, 0.78);
-}}
-
-.image-container {{
-    position: relative;
-    width: 100%;
-    aspect-ratio: 4/3;
-    background: rgba(62, 77, 35, 0.58);
-}}
-
-.image-container img {{
-    width: 100%;
-    height: 100%;
-    object-fit: contain;
-    transition: transform 420ms cubic-bezier(.2,.8,.2,1), filter 420ms ease;
-}}
-
-.image-card:hover .image-container img {{
-    transform: scale(1.035);
-    filter: saturate(1.06) brightness(1.04);
-}}
-
-.meta-overlay {{
-    padding: 12px 14px;
-    background: rgba(62, 77, 35, 0.94);
-    backdrop-filter: blur(10px);
-    -webkit-backdrop-filter: blur(10px);
-    color: var(--beige);
-    font-size: 18px;
-    line-height: 1.5;
-    border-top: 1px solid var(--border);
-}}
-
-.meta-overlay strong {{
-    color: var(--olive-bright);
-    font-size: 19px;
-}}
-
-/* ---------- Editorial workflow overview ---------- */
-.workflow-panel {{
-    max-width: 1240px;
-    margin: 14px auto 30px;
-    padding: 10px 0 4px;
-}}
-
-.workflow-eyebrow {{
-    color: #E8C88B;
-    font-size: 12px;
-    font-weight: 700;
-    letter-spacing: 0.2em;
-    margin: 0 0 14px 5px;
-}}
-
-.workflow-list {{
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 12px;
-}}
-
-.workflow-row {{
+html { font-size: 19px; }
+[data-testid="stMain"] { scroll-behavior: smooth; }
+.intro {
+    min-height: 82vh;
     display: flex;
     flex-direction: column;
-    align-items: stretch;
-    min-height: 64px;
-    border: 1px solid rgba(167, 180, 138, 0.3);
-    border-radius: 16px;
-    padding: 7px;
-    background: rgba(85, 107, 47, 0.26);
-    backdrop-filter: blur(18px) saturate(120%);
-    -webkit-backdrop-filter: blur(18px) saturate(120%);
-    transition: transform 220ms ease, background 220ms ease, border-color 220ms ease, box-shadow 220ms ease;
-    outline: none;
-}}
-
-.workflow-heading {{
-    min-height: 50px;
-    display: flex;
-    align-items: center;
-    gap: 13px;
-    border: 1px solid rgba(246, 231, 198, 0.88);
-    border-radius: 13px;
-    padding: 0 14px;
-    color: #3E4D23;
-    background: linear-gradient(135deg, rgba(246, 231, 198, 0.98), rgba(242, 219, 176, 0.96));
-    font-size: 17px;
-    font-weight: 650;
-    letter-spacing: 0.015em;
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.56), 0 5px 15px rgba(0, 0, 0, 0.18);
-    backdrop-filter: blur(18px) saturate(125%);
-    -webkit-backdrop-filter: blur(18px) saturate(125%);
-    transition: transform 200ms ease, color 200ms ease, background 200ms ease, border-color 200ms ease, box-shadow 200ms ease;
-}}
-
-.workflow-index {{
-    color: #556B2F;
-    font-size: 12px;
-    font-weight: 700;
-    letter-spacing: 0.08em;
-}}
-
-.workflow-detail {{
-    margin: 0;
-    padding: 0 14px;
-    color: var(--beige);
-    background: linear-gradient(135deg, rgba(85, 107, 47, 0.92), rgba(62, 77, 35, 0.94));
-    border: 1px solid rgba(167, 180, 138, 0.5);
-    border-radius: 12px;
-    backdrop-filter: blur(20px) saturate(125%);
-    -webkit-backdrop-filter: blur(20px) saturate(125%);
-    box-shadow: inset 0 1px 0 rgba(246, 231, 198, 0.12), 0 8px 20px rgba(0, 0, 0, 0.18);
-    font-size: 14px;
-    line-height: 1.5;
-    opacity: 0;
-    visibility: hidden;
-    max-height: 0;
-    transform: translateY(-5px);
-    transition: opacity 220ms ease, visibility 220ms ease, transform 220ms ease, max-height 260ms ease, margin 220ms ease, padding 220ms ease;
-}}
-
-.workflow-row:hover .workflow-heading,
-.workflow-row:focus-visible .workflow-heading {{
-    color: var(--beige);
-    background: linear-gradient(135deg, rgba(85, 107, 47, 0.98), rgba(122, 138, 82, 0.96));
-    border-color: rgba(214, 224, 195, 0.82);
-    box-shadow: inset 0 1px 0 rgba(246, 231, 198, 0.16), 0 8px 22px rgba(0, 0, 0, 0.32);
-}}
-
-.workflow-row:hover,
-.workflow-row:focus-visible {{
-    background: linear-gradient(145deg, rgba(85, 107, 47, 0.36), rgba(62, 77, 35, 0.48));
-    border-color: rgba(167, 180, 138, 0.66);
-    box-shadow: 0 14px 34px rgba(0, 0, 0, 0.34), 0 0 22px rgba(167, 180, 138, 0.14), inset 0 1px 0 rgba(246, 231, 198, 0.12);
-    transform: translateY(-4px);
-}}
-
-.workflow-row:hover .workflow-index,
-.workflow-row:focus-visible .workflow-index {{
-    color: #F2DBB0;
-}}
-
-.workflow-row:hover .workflow-detail,
-.workflow-row:focus-visible .workflow-detail {{
-    opacity: 1;
-    visibility: visible;
-    max-height: 90px;
-    margin-top: 8px;
-    padding-top: 4px;
-    padding-bottom: 8px;
-    transform: translateY(0);
-}}
-
-/* Keep the infer/load controls centered and let results use the full canvas. */
-div[data-testid="stRadio"],
-div[data-testid="stExpander"] {{
-    max-width: 1040px;
-    margin-left: auto;
-    margin-right: auto;
-}}
-
-h1, div[data-testid="stCaptionContainer"] {{
-    text-align: center;
-}}
-
-@media (max-width: 700px) {{
-    .workflow-panel {{ margin: 10px 2px 24px; }}
-    .workflow-list {{ grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }}
-    .workflow-heading {{ min-height: 44px; gap: 9px; padding: 0 10px; font-size: 15px; }}
-    .workflow-detail {{ font-size: 13px; }}
-}}
-
-@media (max-width: 440px) {{
-    .workflow-list {{ grid-template-columns: 1fr; }}
-}}
-
-@media (prefers-reduced-motion: reduce) {{
-    *, *::before, *::after {{
-        animation-duration: 0.01ms !important;
-        animation-iteration-count: 1 !important;
-        transition-duration: 0.01ms !important;
-        scroll-behavior: auto !important;
-    }}
-}}
-
-/* ---------- Clean olive and cream finish ---------- */
-:root {{
-    --olive-deep: #3E4D23;
-    --olive: #556B2F;
-    --olive-mid: #7A8A52;
-    --sage: #A7B48A;
-    --pale-sage: #D6E0C3;
-    --cream: #F6E7C6;
-    --cream-soft: #F2DBB0;
-    --beige: #8B6F4E;
-    --muted-beige: #8B6F4E;
-    --olive-bright: #D6E0C3;
-    --surface: #556B2F;
-    --border: #7A8A52;
-}}
-
-.stApp {{
-    background: #FFFFFF !important;
-    color: #8B6F4E !important;
-}}
-
-.stApp p, .stApp span, .stApp label, .stMarkdown {{
-    color: #8B6F4E;
-}}
-
-h1, h1 span {{
-    background: none !important;
-    animation: none !important;
-    -webkit-text-fill-color: #8B6F4E !important;
-    color: #8B6F4E !important;
-}}
-
-h2, h3, h4, div[data-testid="stCaptionContainer"] {{
-    color: #8B6F4E !important;
-}}
-
-div[data-testid="stExpander"] {{
-    background: #556B2F !important;
-    border: 0 !important;
-    border-radius: 18px !important;
-    box-shadow: 0 12px 28px rgba(62, 77, 35, 0.16) !important;
-    backdrop-filter: none !important;
-    -webkit-backdrop-filter: none !important;
-}}
-
-div[data-testid="stExpander"] summary,
-div[data-testid="stExpander"] label,
-div[data-testid="stExpander"] p,
-div[data-testid="stExpander"] span,
-div[data-testid="stExpander"] [data-testid="stMarkdownContainer"] {{
-    color: #F6E7C6 !important;
-}}
-
-div[data-testid="stTextInput"] input {{
-    background: #FFFFFF !important;
-    color: #8B6F4E !important;
-    border: 1px solid #A7B48A !important;
-    border-radius: 8px !important;
-    box-shadow: none !important;
-    backdrop-filter: none !important;
-    -webkit-backdrop-filter: none !important;
-    text-align: center;
-}}
-
-div[data-testid="stTextInput"] input:focus {{
-    border-color: #556B2F !important;
-    box-shadow: 0 0 0 2px rgba(85, 107, 47, 0.16) !important;
-}}
-
-div[data-testid="stTextInput"] input::placeholder {{
-    color: #8B6F4E !important;
-    opacity: 0.7;
-}}
-
-.stButton > button, .stDownloadButton > button {{
-    color: #F6E7C6 !important;
-    background: #556B2F !important;
-    border: 1px solid #556B2F !important;
-    border-radius: 9px !important;
-    box-shadow: none !important;
-    text-shadow: none !important;
-    backdrop-filter: none !important;
-    -webkit-backdrop-filter: none !important;
-}}
-
-.stButton > button:hover, .stDownloadButton > button:hover {{
-    color: #F6E7C6 !important;
-    background: #7A8A52 !important;
-    border-color: #7A8A52 !important;
-    box-shadow: 0 6px 16px rgba(62, 77, 35, 0.2) !important;
-}}
-
-div[data-testid="stRadio"] > div {{
-    background: #556B2F !important;
-    border: 0 !important;
-    border-radius: 12px !important;
-    box-shadow: none !important;
-    backdrop-filter: none !important;
-    -webkit-backdrop-filter: none !important;
-}}
-
-div[data-testid="stRadio"] label,
-div[data-testid="stRadio"] label span {{
-    color: #F6E7C6 !important;
-}}
-
-div[data-testid="stMultiSelect"] > div,
-div[data-testid="stSelectbox"] [data-baseweb="select"] {{
-    background: #FFFFFF !important;
-    border: 1px solid #A7B48A !important;
-    border-radius: 8px !important;
-    color: #8B6F4E !important;
-    box-shadow: none !important;
-    backdrop-filter: none !important;
-}}
-
-div[data-baseweb="popover"] {{
-    background: #556B2F !important;
-    border: 1px solid #7A8A52 !important;
-    border-radius: 10px !important;
-}}
-
-div[data-baseweb="popover"] li,
-span[data-baseweb="tag"] {{
-    color: #F6E7C6 !important;
-}}
-
-span[data-baseweb="tag"] {{
-    background: #556B2F !important;
-    border-radius: 6px !important;
-}}
-
-.workflow-row {{
-    background: #556B2F !important;
-    border: 0 !important;
-    border-radius: 14px !important;
-    box-shadow: none !important;
-    backdrop-filter: none !important;
-    -webkit-backdrop-filter: none !important;
-}}
-
-.workflow-heading {{
-    color: #F6E7C6 !important;
-    background: transparent !important;
-    border: 0 !important;
-    box-shadow: none !important;
-}}
-
-.workflow-heading span {{
-    color: #F6E7C6 !important;
-}}
-
-.workflow-index {{
-    color: #F2DBB0 !important;
-}}
-
-.workflow-detail {{
-    color: #F6E7C6 !important;
-    background: transparent !important;
-    border: 0 !important;
-    border-radius: 0 !important;
-    box-shadow: none !important;
-    backdrop-filter: none !important;
-    -webkit-backdrop-filter: none !important;
-}}
-
-.workflow-row:hover, .workflow-row:focus-visible {{
-    background: #7A8A52 !important;
-    border: 0 !important;
-    box-shadow: 0 8px 20px rgba(62, 77, 35, 0.18) !important;
-}}
-
-.workflow-row:hover .workflow-heading,
-.workflow-row:focus-visible .workflow-heading {{
-    color: #F6E7C6 !important;
-    background: transparent !important;
-}}
-
-.workflow-row:hover .workflow-index,
-.workflow-row:focus-visible .workflow-index {{
-    color: #F2DBB0 !important;
-}}
-
-.image-card {{
-    background: transparent !important;
-    border: 0 !important;
-    border-radius: 12px !important;
-    box-shadow: none !important;
-}}
-
-.image-card:hover {{
-    border: 0 !important;
-    box-shadow: 0 10px 24px rgba(62, 77, 35, 0.18) !important;
-}}
-
-.meta-overlay {{
-    color: #F6E7C6 !important;
-    background: #556B2F !important;
-    border: 0 !important;
-    border-radius: 0 0 12px 12px;
-    backdrop-filter: none !important;
-    -webkit-backdrop-filter: none !important;
-}}
-
-.meta-overlay strong {{
-    color: #F2DBB0 !important;
-}}
-
-div[data-testid="stAlert"] {{
-    color: #F6E7C6 !important;
-    background: #556B2F !important;
-    border: 0 !important;
-    box-shadow: none !important;
-}}
-
-/* ---------- Revert to the original dark glass UI ---------- */
-:root {{
-    --beige: #e5e7eb;
-    --muted-beige: #9ca3af;
-    --olive-bright: #a78bfa;
-    --surface: rgba(255, 255, 255, 0.04);
-    --border: rgba(100, 116, 139, 0.35);
-}}
-
-.stApp {{
-    background: radial-gradient(circle at 15% 15%, #080c10 0%, #030507 45%, #000000 100%) !important;
-    background-attachment: fixed !important;
-    color: #e5e7eb !important;
-}}
-
-.stApp, .stApp p, .stApp span, .stApp label, .stMarkdown {{
-    color: #e5e7eb !important;
-}}
-
-h1, h1 span {{
-    background: linear-gradient(90deg, #14b8a6, #64748b, #8b5cf6) !important;
-    -webkit-background-clip: text !important;
-    -webkit-text-fill-color: transparent !important;
-    background-clip: text !important;
-    animation: none !important;
-    text-align: left !important;
-}}
-
-h2, h3, h4 {{ color: #818cf8 !important; }}
-
-div[data-testid="stCaptionContainer"] {{
-    text-align: left !important;
-    color: #e5e7eb !important;
-}}
-
-div[data-testid="stExpander"] {{
-    max-width: none !important;
-    background: rgba(255, 255, 255, 0.04) !important;
-    backdrop-filter: blur(14px) !important;
-    -webkit-backdrop-filter: blur(14px) !important;
-    border: 1px solid rgba(100, 116, 139, 0.35) !important;
-    border-radius: 16px !important;
-    box-shadow: 0 4px 20px rgba(0, 0, 0, 0.35) !important;
-}}
-
-div[data-testid="stExpander"] summary {{ color: #a78bfa !important; }}
-div[data-testid="stExpander"] label,
-div[data-testid="stExpander"] p,
-div[data-testid="stExpander"] span,
-div[data-testid="stExpander"] [data-testid="stMarkdownContainer"] {{
-    color: #e5e7eb !important;
-}}
-
-div[data-testid="stTextInput"] input {{
-    background: rgba(255, 255, 255, 0.05) !important;
-    border: 1px solid rgba(100, 116, 139, 0.45) !important;
-    border-radius: 10px !important;
-    color: #e5e7eb !important;
-    box-shadow: none !important;
-    backdrop-filter: blur(6px) !important;
-    -webkit-backdrop-filter: blur(6px) !important;
-    text-align: left !important;
-}}
-
-div[data-testid="stTextInput"] input:focus {{
-    border: 1px solid #6366f1 !important;
-    box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.2) !important;
-}}
-
-div[data-testid="stTextInput"] input::placeholder {{ color: #9ca3af !important; }}
-
-.stButton, .stDownloadButton {{ display: block !important; }}
-.stButton > button, .stDownloadButton > button {{
-    background: linear-gradient(135deg, #4338ca, #6d28d9) !important;
-    color: #e5e7eb !important;
-    border: 1px solid rgba(139, 92, 246, 0.35) !important;
-    border-radius: 12px !important;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3) !important;
-    transform: none;
-}}
-
-.stButton > button span, .stDownloadButton > button span {{ color: #e5e7eb !important; }}
-.stButton > button:hover, .stDownloadButton > button:hover {{
-    background: linear-gradient(135deg, #6366f1, #a21caf) !important;
-    border-color: rgba(217, 70, 239, 0.6) !important;
-}}
-
-div[data-testid="stRadio"] {{ max-width: none !important; }}
-div[data-testid="stRadio"] > div {{
-    background: rgba(255, 255, 255, 0.03) !important;
-    border-radius: 12px !important;
-    border: 1px solid rgba(100, 116, 139, 0.3) !important;
-    box-shadow: none !important;
-}}
-div[data-testid="stRadio"] label,
-div[data-testid="stRadio"] label span {{ color: #e5e7eb !important; }}
-
-div[data-testid="stMultiSelect"] > div,
-div[data-testid="stSelectbox"] [data-baseweb="select"] {{
-    background: rgba(255, 255, 255, 0.05) !important;
-    border: 1px solid rgba(100, 116, 139, 0.45) !important;
-    border-radius: 10px !important;
-    color: #e5e7eb !important;
-    box-shadow: none !important;
-}}
-div[data-baseweb="popover"] {{ background: #171a20 !important; }}
-div[data-baseweb="popover"] li {{ color: #e5e7eb !important; }}
-span[data-baseweb="tag"] {{
-    background: linear-gradient(135deg, #d946ef, #7c3aed) !important;
-    color: #e5e7eb !important;
-    border-radius: 8px !important;
-}}
-div[data-testid="stSlider"] div[role="slider"] {{
-    background-color: #d946ef !important;
-    box-shadow: 0 0 0 4px rgba(217, 70, 239, 0.18) !important;
-}}
-div[data-testid="stCheckbox"] label span {{ border-color: #6366f1 !important; }}
-
-div[data-testid="stAlert"] {{
-    color: #e5e7eb !important;
-    background: rgba(255, 255, 255, 0.04) !important;
-    border: 1px solid rgba(100, 116, 139, 0.3) !important;
-}}
-
-.image-card {{
-    background: rgba(255, 255, 255, 0.04) !important;
-    border: 1px solid rgba(100, 116, 139, 0.35) !important;
-    border-radius: 18px !important;
-    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.4) !important;
-}}
-.image-card:hover {{ border-color: rgba(139, 92, 246, 0.5) !important; }}
-.image-container {{ background: rgba(0, 0, 0, 0.35) !important; }}
-.meta-overlay {{
-    color: #e5e7eb !important;
-    background: rgba(10, 14, 19, 0.8) !important;
-    border-top: 1px solid rgba(100, 116, 139, 0.3) !important;
-}}
-.meta-overlay strong {{ color: #a78bfa !important; }}
-
-.workflow-panel {{ display: block !important; max-width: none !important; }}
-.workflow-eyebrow, .workflow-list {{ display: none !important; }}
-.how-it-works {{
-    display: flex !important;
-    gap: 16px !important;
-    margin: 4px 0 24px !important;
-    flex-wrap: wrap !important;
-}}
-.step-card {{
-    flex: 1 !important;
-    min-width: 220px !important;
-    background: rgba(255, 255, 255, 0.04) !important;
-    backdrop-filter: blur(14px) !important;
-    -webkit-backdrop-filter: blur(14px) !important;
-    border: 1px solid rgba(100, 116, 139, 0.35) !important;
-    border-radius: 16px !important;
-    padding: 16px 18px !important;
-    box-shadow: 0 4px 20px rgba(0, 0, 0, 0.35) !important;
-    transition: all 0.2s ease !important;
-}}
-.step-card:hover {{
-    border-color: rgba(139, 92, 246, 0.5) !important;
-    transform: translateY(-2px);
-}}
-.step-num {{
-    display: inline-flex !important;
-    align-items: center;
     justify-content: center;
-    width: 26px;
-    height: 26px;
-    border-radius: 50%;
-    background: linear-gradient(135deg, #6366f1, #8b5cf6, #d946ef) !important;
-    color: #e5e7eb !important;
+    align-items: center;
+}
+#start { scroll-margin-top: 4rem; }
+a.skip-link {
+    margin-top: 3rem;
+    color: #d4af6a !important;
+    text-decoration: none !important;
+    letter-spacing: .15em;
+    font-size: .85rem;
+}
+.scroll-cue {
+    margin-top: 2.5rem;
+    width: 2px; height: 70px;
+    background: linear-gradient(transparent, #d4af6a);
+    animation: bob 2.4s ease-in-out infinite;
+}
+@keyframes bob { 50% { transform: translateY(10px); } }
+.hero { text-align: center; margin-bottom: 2.2rem; animation: rise .8s ease both; }
+.hero-title {
+    font-family: 'Cormorant Garamond', serif;
+    font-size: clamp(2.8rem, 7vw, 5rem);
     font-weight: 700;
-    font-size: 14px;
-    margin-bottom: 8px;
-}}
-.step-title {{ color: #a78bfa !important; font-weight: 600; font-size: 17px; margin-bottom: 4px; }}
-.step-text {{ color: #9ca3af !important; font-size: 15px; line-height: 1.45; }}
+    line-height: 1.1;
+    background: linear-gradient(100deg, #f7ebc9 20%, #d4af6a 40%, #a3324f 55%, #f7ebc9 80%);
+    background-size: 250% auto;
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    animation: shimmer 9s linear infinite;
+}
+.hero-sub { color: #d4af6a; letter-spacing: .28em; text-transform: uppercase; font-size: .95rem; }
 
-div[data-testid="stCode"] {{
-    color: #F6E7C6 !important;
-    background: #3E4D23 !important;
-    border-radius: 8px !important;
-}}
+.story-step {
+    view-timeline-name: --step;
+    min-height: 90vh;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+    text-align: center;
+}
+.story-name {
+    font-family: 'Cormorant Garamond', serif;
+    font-size: clamp(3rem, 9vw, 5.5rem);
+    font-weight: 700;
+    line-height: 1.1;
+    color: #f0dcae;
+    text-shadow: 0 0 42px rgba(158,42,69,.75);
+}
+.story-desc {
+    max-width: 640px;
+    margin-top: 1.2rem;
+    font-size: 1.35rem;
+    line-height: 1.7;
+    color: #f4ebe6;
+}
+.story-line { width: 2px; height: 90px; margin: 0 auto; background: linear-gradient(transparent, #d4af6a, transparent); }
 
-div[data-testid="stExpander"] pre,
-div[data-testid="stExpander"] code {{ color: #e5e7eb !important; background: #111318 !important; }}
+@supports (animation-timeline: view()) {
+    @media (prefers-reduced-motion: no-preference) {
+        .story-name {
+            animation: reveal linear both;
+            animation-timeline: --step;
+            animation-range: entry 30% cover 44%;
+        }
+        .story-desc span {
+            animation: word linear both;
+            animation-timeline: --step;
+            animation-range: cover calc(28% + var(--i) * 1.5%) cover calc(36% + var(--i) * 1.5%);
+        }
+        /* upload, search and result blocks stream in as they scroll into view */
+        [data-testid="stElementContainer"]:has(#start) ~ div {
+            animation: stream-in linear both;
+            animation-timeline: view();
+            animation-range: entry 10px entry 170px;
+        }
+        @keyframes stream-in { from { opacity: 0; transform: translateY(46px); filter: blur(8px); } to { opacity: 1; transform: none; filter: none; } }
+        @keyframes reveal { from { opacity: 0; transform: translateY(70px) scale(.9); filter: blur(10px); } to { opacity: 1; transform: none; filter: none; } }
+        @keyframes word { from { opacity: .08; } to { opacity: 1; } }
+    }
+}
 
-.glow-layer, .particles-layer {{
-    position: fixed;
-    inset: 0;
-    width: 100vw;
-    height: 100vh;
+h2, h3 { font-family: 'Cormorant Garamond', serif !important; color: #f0dcae !important; }
+
+[data-testid="stFileUploaderDropzone"], [data-testid="stExpander"] details {
+    background: rgba(255,255,255,.045);
+    border: 1px solid rgba(212,175,106,.25);
+    border-radius: 20px;
+    backdrop-filter: blur(16px);
+}
+.stTextInput [data-baseweb="input"], [data-baseweb="select"] > div { border-radius: 14px; }
+
+.stButton > button, .stDownloadButton > button, [data-testid="stFileUploaderDropzone"] button {
+    background: linear-gradient(160deg, rgba(190,60,90,.55), rgba(128,0,32,.45));
+    color: #fff;
+    border: 1px solid rgba(240,220,174,.35);
+    border-radius: 999px;
+    padding: .3rem 1.1rem;
+    min-height: 2.1rem;
+    backdrop-filter: blur(12px);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.22), 0 6px 20px rgba(128,0,32,.35);
+    transition: transform .25s ease, box-shadow .25s ease;
+}
+.stButton > button:hover, .stDownloadButton > button:hover, [data-testid="stFileUploaderDropzone"] button:hover {
+    transform: translateY(-2px);
+    color: #fff;
+    border-color: #f0dcae;
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.3), 0 10px 30px rgba(158,42,69,.6);
+}
+
+.image-card {
+    border-radius: 20px;
     overflow: hidden;
-    pointer-events: none;
-    z-index: 0;
-}}
-.main .block-container {{ position: relative; z-index: 1; }}
-.glow-blob {{ position: absolute; border-radius: 50%; filter: blur(110px); animation: pulseGlow 9s ease-in-out infinite; }}
-.glow-teal {{ top: 8%; left: 8%; width: 560px; height: 560px; background: rgba(99, 102, 241, 0.45); }}
-.glow-amber {{ bottom: 6%; right: 10%; width: 500px; height: 500px; background: rgba(217, 70, 239, 0.32); animation-delay: 3.5s; }}
-@keyframes pulseGlow {{
-    0%, 100% {{ opacity: 0.55; transform: scale(1); }}
-    50% {{ opacity: 1; transform: scale(1.3); }}
-}}
-.particle {{
-    position: absolute; bottom: -40px; border-radius: 50%;
-    background: radial-gradient(circle, rgba(99, 102, 241, 0.55), transparent 70%);
-    animation: floatUp linear infinite;
-}}
-.particle.amber {{ background: radial-gradient(circle, rgba(217, 70, 239, 0.5), transparent 70%); }}
-@keyframes floatUp {{
-    0% {{ transform: translateY(0) translateX(0); opacity: 0; }}
-    10% {{ opacity: 0.7; }}
-    90% {{ opacity: 0.5; }}
-    100% {{ transform: translateY(-115vh) translateX(30px); opacity: 0; }}
-}}
+    margin-bottom: 20px;
+    background: rgba(255,255,255,.05);
+    border: 1px solid rgba(212,175,106,.22);
+    box-shadow: 0 10px 28px rgba(0,0,0,.4);
+    transition: transform .3s ease, border-color .3s ease;
+    animation: rise .5s ease backwards;
+}
+.image-card:hover { transform: translateY(-6px); border-color: rgba(212,175,106,.65); }
+.image-container { aspect-ratio: 4/3; background: rgba(0,0,0,.3); }
+.image-container img { width: 100%; height: 100%; object-fit: contain; }
+.meta-overlay { padding: 12px 16px; font-size: .95rem; color: #d8c3c4; overflow-wrap: anywhere; }
+.meta-overlay strong { color: #f4ebe6; }
+
+@keyframes rise { from { opacity: 0; transform: translateY(18px); } to { opacity: 1; transform: none; } }
+@keyframes shimmer { to { background-position: -250% center; } }
+
+@media (prefers-reduced-motion: reduce) {
+    .hero, .hero-title, .scroll-cue, .image-card { animation: none; }
+    [data-testid="stMain"] { scroll-behavior: auto; }
+}
 </style>
 """, unsafe_allow_html=True)
 
-# Ambient pulsing glow
-st.markdown("""
-<div class="glow-layer">
-    <div class="glow-blob glow-teal"></div>
-    <div class="glow-blob glow-amber"></div>
-</div>
-""", unsafe_allow_html=True)
+story = '<div class="story-line"></div>'.join(
+    f'<div class="story-step"><div class="story-name">{name}</div>'
+    f'<div class="story-desc">{stream_words(text)}</div></div>'
+    for name, text in CARDS
+)
 
-# Ambient floating particles
-st.markdown("""
-<div class="particles-layer">
-    <div class="particle"       style="left:4%;  width:10px; height:10px; animation-duration:19s; animation-delay:0s;"></div>
-    <div class="particle amber" style="left:12%; width:6px;  height:6px;  animation-duration:14s; animation-delay:2s;"></div>
-    <div class="particle"       style="left:20%; width:14px; height:14px; animation-duration:24s; animation-delay:1s;"></div>
-    <div class="particle amber" style="left:29%; width:8px;  height:8px;  animation-duration:17s; animation-delay:5s;"></div>
-    <div class="particle"       style="left:37%; width:5px;  height:5px;  animation-duration:12s; animation-delay:3s;"></div>
-    <div class="particle"       style="left:46%; width:12px; height:12px; animation-duration:21s; animation-delay:6s;"></div>
-    <div class="particle amber" style="left:55%; width:9px;  height:9px;  animation-duration:16s; animation-delay:0.5s;"></div>
-    <div class="particle"       style="left:63%; width:7px;  height:7px;  animation-duration:18s; animation-delay:4s;"></div>
-    <div class="particle"       style="left:71%; width:15px; height:15px; animation-duration:23s; animation-delay:2.5s;"></div>
-    <div class="particle amber" style="left:79%; width:6px;  height:6px;  animation-duration:13s; animation-delay:7s;"></div>
-    <div class="particle"       style="left:87%; width:11px; height:11px; animation-duration:20s; animation-delay:1.5s;"></div>
-    <div class="particle"       style="left:94%; width:8px;  height:8px;  animation-duration:15s; animation-delay:3.5s;"></div>
-</div>
-""", unsafe_allow_html=True)
+st.markdown(
+    '<div class="intro">'
+    '<div class="hero"><div class="hero-title">Vantage Vision</div>'
+    '<div class="hero-sub">AI-powered visual search, refined</div></div>'
+    '<div class="scroll-cue"></div>'
+    '<a class="skip-link" href="#start" target="_self"> &darr;</a>'
+    '</div>'
+    f'{story}'
+    '<div id="start"></div>',
+    unsafe_allow_html=True,
+)
 
 # Main features
 
@@ -1286,7 +535,7 @@ if st.session_state.results:
                         <img src="data:image/png;base64,{img_b64}">
                     </div>
                     <div class="meta-overlay">
-                        <strong>{Path(res['image_path']).name}</strong><br>
+                        <strong>{html.escape(Path(res['image_path']).name.split('_', 1)[-1])}</strong><br>
                         {", ".join(data_items) if data_items else "Image match"}
                     </div>
                     </div>
