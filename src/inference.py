@@ -8,9 +8,11 @@ from src.config import load_config
 import traceback
 
 class YOLOv11Inference():
-    def __init__(self,model_name, device='cuda'):
+    def __init__(self,model_name, device='auto'):
         
         self.model = YOLO(model_name)
+        if device == 'auto':
+            device = 'cuda' if torch.cuda.is_available() else 'cpu'
         self.device=device
         self.model.to(self.device)
         # model:
