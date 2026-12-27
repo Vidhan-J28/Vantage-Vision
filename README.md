@@ -2,89 +2,75 @@
 
 AI-powered visual search, refined.
 
-Vantage Vision is a Streamlit app that runs YOLOv11 object detection over a folder of images, then lets you search, filter, and browse them by the objects found inside — with bounding boxes, class highlighting, and a customizable grid view.
+Vantage Vision is a Streamlit app for searching your own images. Upload photos or a whole folder, let YOLOv11 detect the objects in them, then filter by object class, describe what you want in plain language (ranked with CLIP), or both.
 
 ## How it works
 
-1. **Analyze** — Point Vantage Vision at a folder of images. A YOLOv11 model scans every photo and detects the objects in it, no manual tagging needed.
-2. **Store** — Detections are saved to a metadata file you can reload anytime, so you only need to analyze a folder once.
-3. **Search** — Filter by YOLO-detected classes, or describe what you want in natural language and rank images with CLIP. Both search methods can be combined.
-4. **Review** — Browse results in a resizable grid with optional bounding boxes, and highlight only the classes you searched for.
+1. **Analyze** — Upload images or a whole folder. A YOLOv11 model scans every photo and detects the objects in it, with no manual tagging.
+2. **Detect** — Detected objects and their counts are kept for your current session.
+3. **Search** — Filter by detected classes, describe what you want in natural language, or combine the two.
+4. **Review** — Browse results in a resizable grid with optional bounding boxes and match highlighting.
 
 ## Features
 
-- 🔍 Object detection search across an entire image folder
-- 🧠 Powered by YOLOv11 (via the `ultralytics` package)
-- 💬 Natural-language image search with CLIP embeddings (via `open-clip-torch`)
-- 💾 Save/reload analyzed metadata so you don't have to re-run detection every time
-- 🎛️ Filter by "at least one selected class" or "all selected classes", with optional max-count thresholds per class
-- 🖼️ Adjustable grid view (2–6 columns) with bounding-box overlays and match highlighting
+- 📁 Upload individual images or an entire folder (JPG, JPEG, PNG)
+- 🔍 Object detection with YOLOv11 (`ultralytics`)
+- 💬 Natural-language image search with CLIP (`open-clip-torch`)
+- 🎛️ Match "at least one" or "all" selected classes, with optional maximum counts
+- 🚫 Simple exclusions such as "without a person", enforced using YOLO detections
+- 🖼️ Adjustable grid (2–6 columns) with bounding boxes and highlighting
 - 📤 Export search results as JSON
-- 🌌 Dark, glassmorphic UI with animated ambient glow
 
-## Requirements
+## Using the app
 
-- Python 3.9+
-- [Streamlit](https://streamlit.io/)
-- [Ultralytics](https://github.com/ultralytics/ultralytics) (YOLOv11)
-- Pillow
+1. Choose **Images** or **A folder** and upload your files.
+2. Click **Start Inferencing**.
+3. Under **Discover**, enter a description, select object classes, or both.
+4. Click **Find Images**.
+5. Adjust **View Options**, or download the results from **Export Options**.
 
-Install dependencies:
+CLIP ranks images by similarity to your description. It does not make a strict yes/no decision, so lower-ranked results may not match. The first description search is slower because the CLIP weights have to be downloaded.
+
+Uploaded images are processed on the server running the app and are used for your current session. Avoid uploading private or sensitive photos to a public deployment.
+
+## Run locally
+
 ```bash
+git clone https://github.com/Vidhan-J28/Vantage-Vision.git
+cd Vantage-Vision
 pip install -r requirements.txt
-```
-
-//.\.venv\Scripts\python.exe -m streamlit run app.py
-
-
-> If you don't have a `requirements.txt` yet, a minimal one looks like:
-> ```
-> streamlit
-> ultralytics
-> pillow
-> ```
-
-## Configuration
-
-Vantage Vision reads optional defaults from a config file (see `src/config.py`), including:
-- `model.yolo` — path/name of the YOLO weights to use by default
-- `model.conf_threshold` — confidence threshold for displaying detections
-- `app.default_grid` — default grid size for the results view
-- `app.show_boxes` — whether bounding boxes are shown by default
-- `app.highlight_matches` — whether only matching classes are highlighted by default
-- `app.search_mode` — default search mode ("Atleast one of the selected ones" / "All of the selected ones")
-
-If no config is found, sensible defaults are used automatically.
-
-## Running the app
-
-```bash
 streamlit run app.py
 ```
 
-Then in the browser:
-1. Choose **"Analyze New Images"**, enter the path to a folder of images and your YOLO weights, leave **Enable text-based semantic search** on, and click **Start Inferencing**. YOLO detections and CLIP image embeddings are saved together.
-2. In **Discover**, enter a natural-language description to rank images, select YOLO classes to narrow results, or use both. Simple absence requests such as "a photo without a person" use YOLO detections to exclude images containing that class. Set class count limits as needed, then click **Find Images**.
-3. Adjust the **View Options** (show boxes, grid size, highlight matches) to browse your results.
-4. Optionally export your results as JSON from the **Export Options** section.
+A GPU is used automatically for both models if PyTorch can access one. Otherwise the app runs on the CPU.
 
-Next time, skip analysis entirely by choosing **"Load Existing Data"** and pointing to the saved metadata file. Older metadata without CLIP embeddings is indexed when you run a text search; those embeddings stay in the current app session, while newly analyzed collections save them in `ALL_DATA.json`.
+## Configuration
 
-The first CLIP search downloads the configured OpenCLIP weights if they are not already cached. Configure the model, pretrained weights, and device in `configs/default.yaml`. CLIP search can be disabled during analysis to keep metadata smaller and avoid the additional model load.
+Defaults are set in `configs/default.yaml`:
+
+| Setting | Purpose |
+|---|---|
+| `model.yolo` | YOLO weights to use |
+| `model.conf_threshold` | Minimum detection confidence |
+| `clip.model`, `clip.pretrained` | OpenCLIP model and weights |
+| `clip.device` | `auto`, `cpu` or `cuda` |
+| `app.default_grid` | Default number of grid columns |
+| `app.show_boxes` | Show bounding boxes by default |
+| `app.highlight_matches` | Highlight only searched classes by default |
+| `app.search_mode` | Default class matching mode |
 
 ## Project structure
 
 ```
 .
-├── app.py                 # Streamlit UI and app logic
+├── app.py               # Streamlit UI and search logic
+├── configs/
+│   └── default.yaml     # App and model settings
 ├── src/
-│   ├── inference.py        # YOLOv11Inference wrapper
-│   ├── clip_search.py      # CLIP image/text embeddings and similarity
-│   ├── utils.py             # save / load_data / get_class_freq helpers
-│   └── config.py            # load_config helper
-└── README.md
+│   ├── inference.py     # YOLOv11 wrapper
+│   ├── clip_search.py   # CLIP embeddings and similarity
+│   ├── utils.py         # Metadata helpers
+│   └── config.py        # Config loader
+├── requirements.txt     # Python dependencies
+└── packages.txt         # System packages for Streamlit Cloud
 ```
-
-## License
-
-Add your preferred license here (e.g. MIT).
