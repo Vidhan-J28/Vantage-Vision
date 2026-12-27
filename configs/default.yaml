@@ -1,5 +1,5 @@
 model:
-  yolo : "yolo11m.pt"
+  yolo : "yolo11n.pt"
   conf_threshold : 0.65
 
 clip:

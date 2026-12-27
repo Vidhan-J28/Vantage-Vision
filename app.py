@@ -1101,12 +1101,16 @@ if st.session_state.metadata:
         searchable_query, _ = remove_negated_classes(
             semantic_query.strip(), st.session_state.unique_classes
         )
-        max_results = st.slider(
-            "Number of semantic results to show", min_value=1,
-            max_value=max(1, len(st.session_state.metadata)),
-            value=max(1, min(100, len(st.session_state.metadata))),
-            disabled=not bool(searchable_query),
-        )
+        total_images = len(st.session_state.metadata)
+        max_results = total_images
+        if total_images > 1:
+            max_results = st.slider(
+                "Number of semantic results to show",
+                min_value=1,
+                max_value=total_images,
+                value=min(100, total_images),
+                disabled=not bool(searchable_query),
+            )
         if semantic_query.strip():
             st.caption(
                 "CLIP ranks every image by similarity; it does not make a strict yes/no decision. "
