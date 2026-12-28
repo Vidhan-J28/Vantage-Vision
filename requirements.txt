@@ -1,9 +1,15 @@
---extra-index-url https://download.pytorch.org/whl/cpu
-ultralytics
+# Keep one OpenCV provider. Streamlit Cloud runs Linux without a desktop.
+ultralytics-opencv-headless==8.4.260 ; sys_platform == "linux"
+opencv-python-headless==5.1.0.95 ; sys_platform == "linux"
+ultralytics ; sys_platform != "linux"
+
+# CPU wheels for the deployed Python 3.14 runtime. Resolve other packages from PyPI.
+torch @ https://download-r2.pytorch.org/whl/cpu/torch-2.14.1%2Bcpu-cp314-cp314-manylinux_2_28_x86_64.whl#sha256=35103e180214793207f95d7e12e100ecba3ace6f5fb37e1fcefbb07e096ed180 ; sys_platform == "linux" and platform_machine == "x86_64" and python_version == "3.14"
+torchvision @ https://download-r2.pytorch.org/whl/cpu/torchvision-0.29.1%2Bcpu-cp314-cp314-manylinux_2_28_x86_64.whl#sha256=265b7c27a54bd17fad35494e478ddcf9028187898a8b1c73df515b8be83bc44f ; sys_platform == "linux" and platform_machine == "x86_64" and python_version == "3.14"
+torch ; sys_platform != "linux" or platform_machine != "x86_64" or python_version != "3.14"
+torchvision ; sys_platform != "linux" or platform_machine != "x86_64" or python_version != "3.14"
+
 streamlit
-opencv-python
 pyyaml
-torch
-torchvision
 pillow
 open-clip-torch
