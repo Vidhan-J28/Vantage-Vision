@@ -6,8 +6,4 @@ pyyaml
 torch
 torchvision
 pillow
-pandas
-numpy
 open-clip-torch
-
-

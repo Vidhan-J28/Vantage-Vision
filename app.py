@@ -1,22 +1,21 @@
-import streamlit as st
-import sys 
-from pathlib import Path
-import time
-from src.inference import YOLOv11Inference
-from src.utils import save, load_data, get_class_freq
-from src.config import load_config
-from src.clip_search import (
-    CLIPEmbedder,
-    add_image_embeddings,
-    cosine_similarity,
-    remove_negated_classes,
-)
-from PIL import Image, ImageDraw, ImageFont, ImageOps
 import base64
 import html
 import io
-import tempfile
 import json
+import tempfile
+from pathlib import Path
+
+import streamlit as st
+from PIL import Image, ImageDraw, ImageFont, ImageOps
+from ultralytics.utils import ASSETS
+
+from src.clip_search import (
+    CLIPEmbedder,
+    remove_negated_classes,
+)
+from src.config import load_config
+from src.inference import YOLOv11Inference
+from src.utils import get_class_freq, matches_classes
 
 try:
     APP_CONFIG = load_config()
@@ -27,13 +26,14 @@ MODEL_DEFAULT = APP_CONFIG.get("model", {}).get("yolo", "yolo11m.pt")
 GRID_DEFAULT = APP_CONFIG.get("app", {}).get("default_grid", 4)
 SHOW_BOXES_DEFAULT = APP_CONFIG.get("app", {}).get("show_boxes", False)
 HIGHLIGHT_DEFAULT = APP_CONFIG.get("app", {}).get("highlight_matches", True)
-SEARCH_MODE_DEFAULT = APP_CONFIG.get("app", {}).get("search_mode", "Atleast one of the selected ones")
+SEARCH_MODE_DEFAULT = APP_CONFIG.get("app", {}).get(
+    "search_mode", "Atleast one of the selected ones"
+)
 CONF_THRESHOLD = APP_CONFIG.get("model", {}).get("conf_threshold", 0.3)
 CLIP_CONFIG = APP_CONFIG.get("clip", {})
 CLIP_MODEL = CLIP_CONFIG.get("model", "ViT-B-32")
 CLIP_PRETRAINED = CLIP_CONFIG.get("pretrained", "laion2b_s34b_b79k")
 CLIP_DEVICE = CLIP_CONFIG.get("device", "auto")
-CLIP_INDEX_BY_DEFAULT = CLIP_CONFIG.get("index_during_analysis", True)
 
 
 @st.cache_resource(show_spinner=False)
@@ -41,341 +41,335 @@ def get_clip_embedder(model_name, pretrained, device):
     return CLIPEmbedder(model_name=model_name, pretrained=pretrained, device=device)
 
 
-
 @st.cache_data
 def load_image(path):
-    img = Image.open(path)
-    img = ImageOps.exif_transpose(img)  # normalize orientation NOW, upfront.
-                                         # cv2.imread on this OpenCV build already auto-rotates
-                                         # to this same corrected orientation before YOLO sees it,
-                                         # so this keeps the display frame and detection frame in sync.
-    original_size = img.size            # (width, height) in that corrected/upright frame
-    img.thumbnail((900, 900))           # Resize once, already upright
-    return img.copy(), original_size
+    # Keep display coordinates aligned with the orientation used for detection.
+    with Image.open(path) as source:
+        img = ImageOps.exif_transpose(source)
+        original_size = img.size
+        img.thumbnail((900, 900))
+        return img, original_size
+
+
+ASSET_DIR = Path(__file__).resolve().parent / "assets"
+FONT_DIR = ASSET_DIR / "fonts"
+
+
+@st.cache_data
+def font_styles():
+    rules = []
+    for family, filename, weights in (
+        ("DM Sans", "DMSans.ttf", "100 1000"),
+        ("Lora", "Lora.ttf", "400 700"),
+    ):
+        data = base64.b64encode((FONT_DIR / filename).read_bytes()).decode("ascii")
+        rules.append(
+            f"@font-face {{font-family:'{family}';font-weight:{weights};font-display:swap;"
+            f"src:url(data:font/ttf;base64,{data}) format('truetype');}}"
+        )
+    return "<style>" + "".join(rules) + "</style>"
+
 
 @st.cache_resource
 def get_font():
-    try:
-        return ImageFont.truetype("arial.ttf",18)
-    except:
-        return ImageFont.load_default(size=18)
+    font = ImageFont.truetype(str(FONT_DIR / "DMSans.ttf"), 18)
+    font.set_variation_by_axes([18, 600])
+    return font
 
-sys.path.append(str(Path(__file__).parent))
-
-@st.cache_data
-def img_to_base64(image_bytes):
-
-    img=Image.open(io.BytesIO(image_bytes))
-
-    buffered=io.BytesIO()
-
-    img.save(buffered,format="PNG")
-
-    return base64.b64encode(buffered.getvalue()).decode()
 
 def init_session_state():
-    session_defaults={
-        'metadata':None,
-        'unique_classes'  :[None],
-        'freq_classes':{None},
-        'search_param' : {
-            'mode' : SEARCH_MODE_DEFAULT,
-            'selected_ones' : [],
-            'maxcnt' : {} #max cnt of each selected class by user
-        },
-        'results' : [],
-        'semantic_query': '',
-        'show_boxes' : SHOW_BOXES_DEFAULT,
-        'grid' : GRID_DEFAULT,
-        'highlight_matches' : HIGHLIGHT_DEFAULT,
-        
-        
+    session_defaults = {
+        "metadata": None,
+        "unique_classes": [],
+        "freq_classes": {},
+        "search_param": {"mode": SEARCH_MODE_DEFAULT, "selected_ones": [], "maxcnt": {}},
+        "results": [],
+        "show_boxes": SHOW_BOXES_DEFAULT,
+        "grid": GRID_DEFAULT,
+        "highlight_matches": HIGHLIGHT_DEFAULT,
     }
-    
-    for key,value in session_defaults.items():
+
+    for key, value in session_defaults.items():
         if key not in st.session_state:
-            st.session_state[key]=value
-            
+            st.session_state[key] = value
+
+
 init_session_state()
 
-st.set_page_config(page_title='Vantage Vision' , page_icon='✨' , layout='wide')
+st.set_page_config(page_title="Vantage Vision", page_icon="✨", layout="wide")
 CARDS = [
-    ("Analyze", "Upload your images or a whole folder. YOLOv11 scans every photo and detects its objects, with no manual tagging."),
-    ("Detect", "Detected objects and their counts are kept for your current session, ready to search right away."),
-    ("Search", "Describe what you want, pick object classes, or combine both to find the matching images."),
-    ("Review", "Browse results in a resizable grid with optional bounding boxes and highlighted matches."),
+    (
+        "Analyze",
+        "Upload your images or a whole folder. YOLOv11 scans every photo and detects its objects, with no manual tagging.",
+    ),
+    (
+        "Detect",
+        "Detected objects and their counts are kept for your current session, ready to search right away.",
+    ),
+    ("Search", "Describe a scene or search by detected object classes."),
+    (
+        "Review",
+        "Browse results in a resizable grid with optional bounding boxes and highlighted matches.",
+    ),
 ]
 
 
-def stream_words(text):
-    """Wrap each word so CSS can reveal the words one by one while scrolling."""
-    return " ".join(
-        f'<span style="--i:{i}">{word}</span>' for i, word in enumerate(text.split())
+st.html(font_styles())
+styles = (ASSET_DIR / "styles.css").read_text(encoding="utf-8")
+st.markdown(f"<style>\n{styles}</style>", unsafe_allow_html=True)
+
+
+FEATURE_PATHS = {
+    "Analyze": "M5 13V7Q5 5 7 5H13 M23 5H29Q31 5 31 7V13 M31 23V29Q31 31 29 31H23 M13 31H7Q5 31 5 29V23 M3 18H33",
+    "Detect": "M4 6H23V24H4Z M16 15H32V30H16Z",
+    "Search": "M26 15A11 11 0 1 1 4 15A11 11 0 1 1 26 15 M23 23L32 32",
+    "Review": "M4 5H15V16H4Z M21 5H32V16H21Z M4 22H15V31H4Z M21 22H32V31H21Z",
+}
+
+
+def feature_icon(name):
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36" fill="none" '
+        'stroke="#526034" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">'
+        f'<path d="{FEATURE_PATHS[name]}"/></svg>'
     )
+    data = base64.b64encode(svg.encode()).decode("ascii")
+    return f'<img class="feature-icon" alt="" src="data:image/svg+xml;base64,{data}">'
 
 
-st.markdown("""
-<style>
-@import url('https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@600;700&family=Inter:wght@400;500;600&display=swap');
+def ink_text(text, heading=False):
+    words = text.split()
+    parts = []
+    for i, word in enumerate(words):
+        delay = 0 if heading else 0.16 + 0.34 * i / max(1, len(words) - 1)
+        label = html.escape(word)
+        letters = "".join(f"<span>{html.escape(char)}</span>" for char in word)
+        parts.append(
+            f'<span class="ink-word" style="--delay:{delay:.3f}">'
+            f'<span class="printed">{label}</span>'
+            f'<span class="outline" aria-hidden="true">{letters}</span></span>'
+        )
+    return " ".join(parts)
 
-.stApp {
-    background:
-        radial-gradient(ellipse at 12% 0%, rgba(128, 0, 32, 0.45), transparent 50%),
-        radial-gradient(ellipse at 92% 25%, rgba(158, 42, 69, 0.25), transparent 45%),
-        radial-gradient(ellipse at 50% 110%, rgba(90, 10, 35, 0.45), transparent 55%),
-        #0e0508;
-    background-attachment: fixed;
-    font-family: 'Inter', sans-serif;
-}
-header[data-testid="stHeader"] { background: transparent; }
-.block-container { max-width: 1180px; padding-top: 3.5rem; }
 
-html { font-size: 19px; }
-[data-testid="stMain"] { scroll-behavior: smooth; }
-.intro {
-    min-height: 82vh;
-    display: flex;
-    flex-direction: column;
-    justify-content: center;
-    align-items: center;
-}
-#start { scroll-margin-top: 4rem; }
-a.skip-link {
-    margin-top: 3rem;
-    color: #d4af6a !important;
-    text-decoration: none !important;
-    letter-spacing: .15em;
-    font-size: .85rem;
-}
-.scroll-cue {
-    margin-top: 2.5rem;
-    width: 2px; height: 70px;
-    background: linear-gradient(transparent, #d4af6a);
-    animation: bob 2.4s ease-in-out infinite;
-}
-@keyframes bob { 50% { transform: translateY(10px); } }
-.hero { text-align: center; margin-bottom: 2.2rem; animation: rise .8s ease both; }
-.hero-title {
-    font-family: 'Cormorant Garamond', serif;
-    font-size: clamp(2.8rem, 7vw, 5rem);
-    font-weight: 700;
-    line-height: 1.1;
-    background: linear-gradient(100deg, #f7ebc9 20%, #d4af6a 40%, #a3324f 55%, #f7ebc9 80%);
-    background-size: 250% auto;
-    -webkit-background-clip: text;
-    background-clip: text;
-    color: transparent;
-    animation: shimmer 9s linear infinite;
-}
-.hero-sub { color: #d4af6a; letter-spacing: .28em; text-transform: uppercase; font-size: .95rem; }
-
-.story-step {
-    view-timeline-name: --step;
-    min-height: 90vh;
-    display: flex;
-    flex-direction: column;
-    justify-content: center;
-    align-items: center;
-    text-align: center;
-}
-.story-name {
-    font-family: 'Cormorant Garamond', serif;
-    font-size: clamp(3rem, 9vw, 5.5rem);
-    font-weight: 700;
-    line-height: 1.1;
-    color: #f0dcae;
-    text-shadow: 0 0 42px rgba(158,42,69,.75);
-}
-.story-desc {
-    max-width: 640px;
-    margin-top: 1.2rem;
-    font-size: 1.35rem;
-    line-height: 1.7;
-    color: #f4ebe6;
-}
-.story-line { width: 2px; height: 90px; margin: 0 auto; background: linear-gradient(transparent, #d4af6a, transparent); }
-
-@supports (animation-timeline: view()) {
-    @media (prefers-reduced-motion: no-preference) {
-        .story-name {
-            animation: reveal linear both;
-            animation-timeline: --step;
-            animation-range: entry 30% cover 44%;
-        }
-        .story-desc span {
-            animation: word linear both;
-            animation-timeline: --step;
-            animation-range: cover calc(28% + var(--i) * 1.5%) cover calc(36% + var(--i) * 1.5%);
-        }
-        /* upload, search and result blocks stream in as they scroll into view */
-        [data-testid="stElementContainer"]:has(#start) ~ div {
-            animation: stream-in linear both;
-            animation-timeline: view();
-            animation-range: entry 10px entry 170px;
-        }
-        @keyframes stream-in { from { opacity: 0; transform: translateY(46px); filter: blur(8px); } to { opacity: 1; transform: none; filter: none; } }
-        @keyframes reveal { from { opacity: 0; transform: translateY(70px) scale(.9); filter: blur(10px); } to { opacity: 1; transform: none; filter: none; } }
-        @keyframes word { from { opacity: .08; } to { opacity: 1; } }
-    }
-}
-
-h2, h3 { font-family: 'Cormorant Garamond', serif !important; color: #f0dcae !important; }
-
-[data-testid="stFileUploaderDropzone"], [data-testid="stExpander"] details {
-    background: rgba(255,255,255,.045);
-    border: 1px solid rgba(212,175,106,.25);
-    border-radius: 20px;
-    backdrop-filter: blur(16px);
-}
-.stTextInput [data-baseweb="input"], [data-baseweb="select"] > div { border-radius: 14px; }
-
-.stButton > button, .stDownloadButton > button, [data-testid="stFileUploaderDropzone"] button {
-    background: linear-gradient(160deg, rgba(190,60,90,.55), rgba(128,0,32,.45));
-    color: #fff;
-    border: 1px solid rgba(240,220,174,.35);
-    border-radius: 999px;
-    padding: .3rem 1.1rem;
-    min-height: 2.1rem;
-    backdrop-filter: blur(12px);
-    box-shadow: inset 0 1px 0 rgba(255,255,255,.22), 0 6px 20px rgba(128,0,32,.35);
-    transition: transform .25s ease, box-shadow .25s ease;
-}
-.stButton > button:hover, .stDownloadButton > button:hover, [data-testid="stFileUploaderDropzone"] button:hover {
-    transform: translateY(-2px);
-    color: #fff;
-    border-color: #f0dcae;
-    box-shadow: inset 0 1px 0 rgba(255,255,255,.3), 0 10px 30px rgba(158,42,69,.6);
-}
-
-.image-card {
-    border-radius: 20px;
-    overflow: hidden;
-    margin-bottom: 20px;
-    background: rgba(255,255,255,.05);
-    border: 1px solid rgba(212,175,106,.22);
-    box-shadow: 0 10px 28px rgba(0,0,0,.4);
-    transition: transform .3s ease, border-color .3s ease;
-    animation: rise .5s ease backwards;
-}
-.image-card:hover { transform: translateY(-6px); border-color: rgba(212,175,106,.65); }
-.image-container { aspect-ratio: 4/3; background: rgba(0,0,0,.3); }
-.image-container img { width: 100%; height: 100%; object-fit: contain; }
-.meta-overlay { padding: 12px 16px; font-size: .95rem; color: #d8c3c4; overflow-wrap: anywhere; }
-.meta-overlay strong { color: #f4ebe6; }
-
-@keyframes rise { from { opacity: 0; transform: translateY(18px); } to { opacity: 1; transform: none; } }
-@keyframes shimmer { to { background-position: -250% center; } }
-
-@media (prefers-reduced-motion: reduce) {
-    .hero, .hero-title, .scroll-cue, .image-card { animation: none; }
-    [data-testid="stMain"] { scroll-behavior: auto; }
-}
-</style>
-""", unsafe_allow_html=True)
-
-story = '<div class="story-line"></div>'.join(
-    f'<div class="story-step"><div class="story-name">{name}</div>'
-    f'<div class="story-desc">{stream_words(text)}</div></div>'
+layers = "".join(
+    '<div class="layer"><div class="layer-body">'
+    f"{feature_icon(name)}"
+    f'<div class="story-name">{ink_text(name, heading=True)}</div>'
+    f'<div class="story-desc">{ink_text(text)}</div></div></div>'
     for name, text in CARDS
 )
+rings = "".join(
+    f'<i style="--start:{start}%;--end:{start + 60}%"></i>' for start in range(-60, 111, 10)
+)
+story = (
+    f'<div class="stage-wrap"><div class="stage">{layers}'
+    f'<div class="tunnel" aria-hidden="true">{rings}</div></div></div>'
+)
 
-st.markdown(
+st.html(
     '<div class="intro">'
     '<div class="hero"><div class="hero-title">Vantage Vision</div>'
-    '<div class="hero-sub">AI-powered visual search, refined</div></div>'
-    '<div class="scroll-cue"></div>'
-    '<a class="skip-link" href="#start" target="_self"> &darr;</a>'
-    '</div>'
-    f'{story}'
-    '<div id="start"></div>',
+    '<div class="hero-sub">Search your photos by scene or object.</div></div>'
+    '<a class="down-arrow" href="#story" target="_self" aria-label="Scroll down"></a>'
+    "</div>"
+    f'<div id="story"></div>{story}'
+)
+
+
+@st.cache_data
+def example_photo():
+    # YOLO11n detections on the 810 x 1080 Ultralytics sample, confidence >= 0.65.
+    boxes = [
+        ("bus", 4, 229, 796, 728),
+        ("person", 47, 400, 239, 904),
+        ("person", 223, 409, 344, 860),
+        ("person", 671, 395, 809, 879),
+    ]
+    overlay = "".join(
+        f'<div class="box" style="left:{x / 810:.3%};top:{y / 1080:.3%};'
+        f'width:{(x2 - x) / 810:.3%};height:{(y2 - y) / 1080:.3%}"><span>{label}</span></div>'
+        for label, x, y, x2, y2 in boxes
+    )
+    return base64.b64encode((ASSETS / "bus.jpg").read_bytes()).decode("ascii"), overlay
+
+
+if (ASSETS / "bus.jpg").is_file():
+    with st.container(key="example"):
+        photo, explanation = st.columns([2, 3], vertical_alignment="center", gap="large")
+        with explanation:
+            st.subheader("One photo, two searches")
+            focus = st.segmented_control(
+                "Example prompt",
+                ["Scene", "Background"],
+                default="Scene",
+                label_visibility="collapsed",
+            )
+            detail = focus == "Background"
+            prompt = (
+                "Tall buildings and balconies in the background"
+                if detail
+                else "People standing beside a bus on a city street"
+            )
+            st.markdown(f'<div class="example-prompt">“{prompt}”</div>', unsafe_allow_html=True)
+            st.write(
+                "Look at the railings above the bus. CLIP can match those details even when "
+                "the detector has no label for a balcony. The zoom illustrates the prompt."
+                if detail
+                else "YOLO detected one bus and three people. Search by those classes for exact "
+                "filters, or describe the whole scene to CLIP."
+            )
+            st.caption("Example photo from Ultralytics · YOLO11n")
+        with photo:
+            sample, overlay = example_photo()
+            st.markdown(
+                f'<div class="sample-photo {"detail" if detail else ""}">'
+                f'<img alt="People beside a blue bus below apartment balconies" '
+                f'src="data:image/jpeg;base64,{sample}">{overlay}</div>',
+                unsafe_allow_html=True,
+            )
+
+st.markdown(
+    '<nav id="start" class="workspace-nav" aria-label="Image search steps">'
+    '<a href="#step-01" target="_self">Image library</a>'
+    '<a href="#step-02" target="_self">Discover</a>'
+    '<a href="#step-03" target="_self">Results</a></nav>',
     unsafe_allow_html=True,
 )
 
-# Main features
 
-upload_mode = st.radio("Upload:", ("Images", "A folder"), horizontal=True)
-files = st.file_uploader(
-    "Choose your images",
-    type=["jpg", "jpeg", "png"],
-    accept_multiple_files=True if upload_mode == "Images" else "directory",
-)
+def section_title(step, title):
+    st.markdown(
+        f'<div class="section-title" id="step-{step}">'
+        f'<span class="name" role="heading" aria-level="2">{title}</span></div>',
+        unsafe_allow_html=True,
+    )
 
-if st.button("Start Inferencing"):
-    if files:
-        try:
-            with st.spinner("Detecting Objects...."):
-                tmp = tempfile.TemporaryDirectory()
-                for i, file in enumerate(files):
-                    name = Path(file.name)
-                    target = Path(tmp.name) / f"{i}_{name.stem}{name.suffix.lower()}"
-                    target.write_bytes(file.getvalue())
 
-                all_data = YOLOv11Inference(MODEL_DEFAULT).analyze_dir(tmp.name)
+with st.container(key="library"):
+    section_title("01", "Image library")
+    upload_mode = st.radio(
+        "Upload", ("Images", "A folder"), horizontal=True, label_visibility="collapsed"
+    )
+    files = st.file_uploader(
+        "Choose your images",
+        type=["jpg", "jpeg", "png"],
+        accept_multiple_files=True if upload_mode == "Images" else "directory",
+    )
 
-                st.session_state.upload_dir = tmp
-                st.session_state.metadata = all_data
-                st.session_state.results = []
-                st.session_state.unique_classes, st.session_state.freq_classes = get_class_freq(all_data)
-                st.success(f"Analyzed {len(all_data)} images")
-        except Exception as e:
-            st.error(f"Error occurred: {e}")
-    else:
-        st.warning("Please upload at least one image")
-                
+    if st.button("Start Inferencing"):
+        if files:
+            try:
+                with st.spinner("Detecting objects..."):
+                    tmp = tempfile.TemporaryDirectory()
+                    for i, file in enumerate(files):
+                        name = Path(file.name)
+                        target = Path(tmp.name) / f"{i}_{name.stem}{name.suffix.lower()}"
+                        target.write_bytes(file.getvalue())
 
-# Search Function
+                    all_data = YOLOv11Inference(MODEL_DEFAULT).analyze_dir(tmp.name)
+
+                    st.session_state.upload_dir = tmp
+                    st.session_state.metadata = all_data
+                    st.session_state.pop("clip_index", None)
+                    st.session_state.results = []
+                    st.session_state.unique_classes, st.session_state.freq_classes = get_class_freq(
+                        all_data
+                    )
+                    if not all_data:
+                        st.warning("No images could be analyzed. Try another upload.")
+            except Exception as e:
+                st.error(f"Error occurred: {e}")
+        else:
+            st.warning("Please upload at least one image")
+
+
+def clear_search_results():
+    st.session_state.results = []
+
 
 if st.session_state.metadata:
-    st.header("Discover")         
-    
-    with st.container():
-        semantic_query = st.text_input(
-            "Describe what you want to find",
-            placeholder="e.g. a red car parked beside a building",
-            help="CLIP ranks images by how closely their visual content matches your description.",
+    with st.container(key="discover"):
+        section_title("02", "Discover")
+        metadata = st.session_state.metadata
+        st.markdown(
+            f'<div class="summary"><span><b>{len(metadata)}</b> Images analyzed</span>'
+            f"<span><b>{sum(item['total_obj'] for item in metadata)}</b> Objects detected</span>"
+            f"<span><b>{len(st.session_state.unique_classes)}</b> Classes</span></div>",
+            unsafe_allow_html=True,
         )
-        st.session_state.search_param['mode'] = st.radio("Mode Of Search : " , ("Atleast one of the selected ones" , "All of the selected ones") , horizontal=True)
-        
-        st.session_state.search_param['selected_ones'] = st.multiselect("All Possible Classes :" , options=st.session_state.unique_classes)
-        
-        if st.session_state.search_param['selected_ones']:
-            st.subheader('(Optional) Threshold Count :  ')
-            
-            cols =st.columns(len(st.session_state.search_param['selected_ones']))
-            
-            for i,cls in enumerate(st.session_state.search_param['selected_ones']):
-                with cols[i]:
-                    st.session_state.search_param['maxcnt'][cls] = st.selectbox(f"Maximum {cls} you want" ,options=["None"] + st.session_state.freq_classes[cls])
-                    
-        searchable_query, _ = remove_negated_classes(
-            semantic_query.strip(), st.session_state.unique_classes
+        search_type = st.radio(
+            "Search by",
+            ("CLIP search", "Object classes"),
+            horizontal=True,
+            label_visibility="collapsed",
+            on_change=clear_search_results,
         )
-        total_images = len(st.session_state.metadata)
-        max_results = total_images
-        if total_images > 1:
-            max_results = st.slider(
-                "Number of semantic results to show",
-                min_value=1,
-                max_value=total_images,
-                value=min(100, total_images),
-                disabled=not bool(searchable_query),
+        params = st.session_state.search_param
+        semantic_query = clip_query = ""
+        excluded_classes = []
+        if search_type == "CLIP search":
+            params["selected_ones"] = []
+            semantic_query = st.text_input(
+                "Image description",
+                placeholder="Describe a scene or background, e.g. balconies above a blue bus",
+                label_visibility="collapsed",
+                help="CLIP compares the full scene and close-ups. Mention the background to give details more weight. Object exclusions use YOLO detections.",
             )
-        if semantic_query.strip():
-            st.caption(
-                "CLIP ranks every image by similarity; it does not make a strict yes/no decision. "
-                "Lower-ranked matches may still be relevant. Simple 'without/no + object' phrases "
-                "are enforced with YOLO detections."
+            clip_query, excluded_classes = remove_negated_classes(
+                semantic_query.strip(), st.session_state.unique_classes
             )
+            total_images = len(st.session_state.metadata)
+            max_results = total_images
+            if clip_query and total_images > 1:
+                max_results = st.slider(
+                    "Maximum ranked results", 1, total_images, min(100, total_images)
+                )
+
+        else:
+            selected = st.multiselect(
+                "Detected classes",
+                options=st.session_state.unique_classes,
+                placeholder="Select detected objects"
+                if st.session_state.unique_classes
+                else "No objects detected",
+                disabled=not st.session_state.unique_classes,
+                label_visibility="collapsed",
+            )
+            params["selected_ones"] = selected
+            if len(selected) > 1:
+                params["mode"] = st.radio(
+                    "Match",
+                    ("Atleast one of the selected ones", "All of the selected ones"),
+                    format_func=lambda mode: "Any selected class"
+                    if mode.startswith("Atleast")
+                    else "All selected classes",
+                    horizontal=True,
+                    label_visibility="collapsed",
+                )
+            if selected:
+                with st.expander("Maximum counts per image"):
+                    for start in range(0, len(selected), 2):
+                        columns = st.columns(2)
+                        for column, cls in zip(columns, selected[start : start + 2]):
+                            params["maxcnt"][cls] = column.selectbox(
+                                cls,
+                                options=["None"] + st.session_state.freq_classes[cls],
+                                format_func=lambda value: "No limit"
+                                if value == "None"
+                                else str(value),
+                            )
 
         if st.button("Find Images", type="primary"):
-            if not semantic_query.strip() and not st.session_state.search_param['selected_ones']:
-                st.warning("Enter a description or select at least one object class.")
+            if not semantic_query.strip() and not st.session_state.search_param["selected_ones"]:
+                st.warning(
+                    "Enter a description."
+                    if search_type == "CLIP search"
+                    else "Select at least one object class."
+                )
             else:
                 try:
-                    query_embedding = None
-                    clip_query, excluded_classes = remove_negated_classes(
-                        semantic_query.strip(), st.session_state.unique_classes
-                    )
+                    clip_scores = None
                     if excluded_classes:
                         st.info(
                             "Excluding images with detected: "
@@ -384,179 +378,174 @@ if st.session_state.metadata:
                         )
 
                     if clip_query:
-                        with st.spinner("Loading CLIP and preparing your search..."):
+                        with st.spinner("Comparing your prompt with scenes and image details..."):
                             clip_embedder = get_clip_embedder(
                                 CLIP_MODEL, CLIP_PRETRAINED, CLIP_DEVICE
                             )
-                            if any("clip_embedding" not in item for item in st.session_state.metadata):
-                                add_image_embeddings(st.session_state.metadata, clip_embedder)
-                            query_embedding = clip_embedder.encode_text(clip_query)
-
-                    result = []
-                    for item in st.session_state.metadata:
-                        if excluded_classes and any(
-                            detection['class'] in excluded_classes
-                            for detection in item['detections']
-                        ):
-                            continue
-
-                        class_matches = {}
-                        for cls in st.session_state.search_param['selected_ones']:
-                            class_detect = [d for d in item['detections'] if d['class'] == cls]
-                            found_count = len(class_detect)
-                            maxcnt = st.session_state.search_param['maxcnt'].get(cls, "None")
-                            class_matches[cls] = (
-                                found_count >= 1
-                                and (maxcnt == "None" or found_count <= int(maxcnt))
+                            if "clip_index" not in st.session_state:
+                                paths = [item["image_path"] for item in metadata]
+                                st.session_state.clip_index = clip_embedder.encode_images(paths)
+                            clip_scores = clip_embedder.search(
+                                st.session_state.clip_index, clip_query
                             )
 
-                        if not class_matches:
-                            matches = True
-                        elif st.session_state.search_param['mode'] == "Atleast one of the selected ones":
-                            matches = any(class_matches.values())
-                        else:
-                            matches = all(class_matches.values())
+                    result = []
+                    for image_id, item in enumerate(metadata):
+                        if not matches_classes(item["class_counts"], params, excluded_classes):
+                            continue
+                        if clip_scores is not None:
+                            item = {**item, "_clip_score": clip_scores[image_id]}
+                        result.append(item)
 
-                        if matches:
-                            if query_embedding is None:
-                                result.append(item)
-                            else:
-                                scored_item = dict(item)
-                                scored_item["_clip_score"] = cosine_similarity(
-                                    query_embedding, item["clip_embedding"]
-                                )
-                                result.append(scored_item)
-
-                    if query_embedding is not None:
+                    if clip_scores is not None:
                         result.sort(key=lambda item: item["_clip_score"], reverse=True)
                         result = result[:max_results]
                     st.session_state.results = result
+                    if not result:
+                        st.info("No images matched. Try adjusting your search.")
                 except Exception as e:
-                    st.error(f"Semantic search failed: {e}")
-            
-#display images
+                    st.error(f"Search failed: {e}")
 
-if st.session_state.results:
-
-    results=st.session_state.results
-
-    st.subheader(f"{len(results)} matching images")
-
-    with st.expander("View Options : " , expanded=True):
-        cols = st.columns(3)
-        with cols[0]:
-            st.session_state.show_boxes=st.checkbox("Show Object Detections" , value=st.session_state.show_boxes)
-            
-        with cols[1]:
-            st.session_state.grid=st.slider("Grid size : " , min_value=2, max_value=6 ,value=st.session_state.grid)
-            
-        with cols[2]:
-            st.session_state.highlight_matches=st.checkbox("Highlight Matching Classes" , value=st.session_state.highlight_matches)
-        
-        
-    
-    #create grid
-    
-    grid_cols=st.columns(st.session_state.grid)
-    col_index=0
-    
-    for res in results:
-        with grid_cols[col_index]:
-            try:
-                img, original_size = load_image(res["image_path"])
-                img = img.copy().convert("RGBA")
-
-                scale_x = img.width / original_size[0]
-                scale_y = img.height / original_size[1]
-
-                draw = ImageDraw.Draw(img)
-
-                if st.session_state.show_boxes:
-
-                    font = get_font()
-
-                    for det in res["detections"]:
-
-                        cls = det["class"]
-
-                        if det["confidence"] < CONF_THRESHOLD:
-                            continue
-
-                        raw_bbox = det["coord"]
-                        bbox = [
-                            raw_bbox[0] * scale_x,
-                            raw_bbox[1] * scale_y,
-                            raw_bbox[2] * scale_x,
-                            raw_bbox[3] * scale_y,
-                        ]
-
-                        thickness = 4
-
-                        if cls in st.session_state.search_param["selected_ones"]:
-                            color = "#00D9FF"
-
-                        elif not st.session_state.highlight_matches:
-                            color = "#FF6B6B"
-
-                        else:
-                            continue
-
-                        draw.rounded_rectangle(bbox, radius=10, outline=color, width=thickness)
-
-                        label = f"{cls} {det['confidence']:.2f}"
-
-                        text_box = draw.textbbox((0, 0), label, font=font)
-
-                        text_w = text_box[2] - text_box[0]
-                        text_h = text_box[3] - text_box[1]
-
-                        label_patch = Image.new("RGBA", (text_w + 8, text_h + 4), color)
-                        label_draw = ImageDraw.Draw(label_patch)
-                        label_draw.text((4, 2), label, fill="black", font=font)
-
-                        img.paste(label_patch, (int(bbox[0]), int(bbox[1])), label_patch)
-
-                img = img.convert("RGB")
-                    
-                data_items = [f"{k} : {v} " for k,v in res['class_counts'].items() if k in st.session_state.search_param['selected_ones']]
-                if "_clip_score" in res:
-                    data_items.append(f"CLIP similarity : {res['_clip_score']:.3f}")
-                    
-                    #image card
-                    
-                # prepare image bytes as base64
-                buffer = io.BytesIO()
-                img.save(buffer, format="PNG")
-                img_b64 = base64.b64encode(buffer.getvalue()).decode()
-
-                st.markdown(f"""
-                    <div class="image-card">
-                    <div class="image-container">
-                        <img src="data:image/png;base64,{img_b64}">
-                    </div>
-                    <div class="meta-overlay">
-                        <strong>{html.escape(Path(res['image_path']).name.split('_', 1)[-1])}</strong><br>
-                        {", ".join(data_items) if data_items else "Image match"}
-                    </div>
-                    </div>
-                    """, unsafe_allow_html=True)
-                        
-            except Exception as e:
-                st.error(f"Error displaying {res['image_path']} : {str(e)}")
-             
-        col_index = (col_index+1)% st.session_state.grid   
-        
-                
-                
-    with st.expander("Export Options"):
-        st.download_button(
-            label="Download Results (JSON)",
-            data = json.dumps(results,indent=2),
-            file_name="search_results.json",
-            mime="application/json"
+else:
+    with st.container(key="preview"):
+        section_title("02", "Discover")
+        st.markdown(
+            '<p class="waiting">Analyze your images to search by description or object class.</p>',
+            unsafe_allow_html=True,
         )
 
-                    
-                
-            
-#C:\Users\ROG\Desktop\tp\Analyzed\tp\ALL_DATA.json
+if st.session_state.results:
+    with st.container(key="gallery"):
+        results = st.session_state.results
+        section_title("03", "Search results")
+        st.caption(f"{len(results)} of {len(metadata)} images · {search_type}")
+
+        with st.expander("View Options", expanded=False):
+            cols = st.columns(3)
+            with cols[0]:
+                st.session_state.show_boxes = st.checkbox(
+                    "Show boxes", value=st.session_state.show_boxes
+                )
+
+            with cols[1]:
+                st.session_state.grid = st.slider(
+                    "Columns", min_value=2, max_value=6, value=st.session_state.grid
+                )
+
+            with cols[2]:
+                st.session_state.highlight_matches = st.checkbox(
+                    "Selected classes only",
+                    value=st.session_state.highlight_matches,
+                    disabled=not params["selected_ones"],
+                )
+
+        grid_cols = st.columns(st.session_state.grid)
+        col_index = 0
+
+        for res in results:
+            with grid_cols[col_index]:
+                try:
+                    img, original_size = load_image(res["image_path"])
+                    img = img.copy().convert("RGBA")
+
+                    scale_x = img.width / original_size[0]
+                    scale_y = img.height / original_size[1]
+
+                    draw = ImageDraw.Draw(img)
+
+                    if st.session_state.show_boxes:
+                        font = get_font()
+
+                        for det in res["detections"]:
+                            cls = det["class"]
+
+                            if det["confidence"] < CONF_THRESHOLD:
+                                continue
+
+                            raw_bbox = det["coord"]
+                            bbox = [
+                                raw_bbox[0] * scale_x,
+                                raw_bbox[1] * scale_y,
+                                raw_bbox[2] * scale_x,
+                                raw_bbox[3] * scale_y,
+                            ]
+
+                            thickness = 4
+
+                            if cls in st.session_state.search_param["selected_ones"]:
+                                color = "#d4eb83"
+
+                            elif (
+                                not st.session_state.highlight_matches
+                                or not params["selected_ones"]
+                            ):
+                                color = "#ffe3ac"
+
+                            else:
+                                continue
+
+                            draw.rounded_rectangle(bbox, radius=10, outline=color, width=thickness)
+
+                            label = f"{cls} {det['confidence']:.2f}"
+
+                            text_box = draw.textbbox((0, 0), label, font=font)
+
+                            text_w = text_box[2] - text_box[0]
+                            text_h = text_box[3] - text_box[1]
+
+                            label_patch = Image.new("RGBA", (text_w + 8, text_h + 4), color)
+                            label_draw = ImageDraw.Draw(label_patch)
+                            label_draw.text(
+                                (4 - text_box[0], 2 - text_box[1]), label, fill="black", font=font
+                            )
+
+                            img.paste(label_patch, (int(bbox[0]), int(bbox[1])), label_patch)
+
+                    img = img.convert("RGB")
+
+                    data_items = [
+                        f"{k} : {v} "
+                        for k, v in res["class_counts"].items()
+                        if k in st.session_state.search_param["selected_ones"]
+                    ]
+                    if "_clip_score" in res:
+                        data_items.append(f"Similarity {res['_clip_score']:.3f}")
+
+                    buffer = io.BytesIO()
+                    img.save(buffer, format="PNG")
+                    img_b64 = base64.b64encode(buffer.getvalue()).decode()
+
+                    st.markdown(
+                        f"""
+                        <div class="image-card">
+                        <div class="image-container">
+                            <img alt="{html.escape(Path(res["image_path"]).name.split("_", 1)[-1])}" src="data:image/png;base64,{img_b64}">
+                        </div>
+                        <div class="meta-overlay">
+                            <strong>{html.escape(Path(res["image_path"]).name.split("_", 1)[-1])}</strong>
+                            {", ".join(data_items) if data_items else "Image match"}
+                        </div>
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
+
+                except Exception as e:
+                    st.error(f"Error displaying {res['image_path']} : {str(e)}")
+
+            col_index = (col_index + 1) % st.session_state.grid
+
+        with st.expander("Export Options"):
+            st.download_button(
+                label="Download Results (JSON)",
+                data=json.dumps(results, indent=2),
+                file_name="search_results.json",
+                mime="application/json",
+            )
+else:
+    with st.container(key="results_preview"):
+        section_title("03", "Search results")
+        st.markdown(
+            '<p class="waiting">Matching images will appear here after you run a search.</p>',
+            unsafe_allow_html=True,
+        )

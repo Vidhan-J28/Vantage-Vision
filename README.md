@@ -1,76 +1,54 @@
-# ✨ Vantage Vision
+# Vantage Vision
 
-AI-powered visual search, refined.
-
-Vantage Vision is a Streamlit app for searching your own images. Upload photos or a whole folder, let YOLOv11 detect the objects in them, then filter by object class, describe what you want in plain language (ranked with CLIP), or both.
-
-## How it works
-
-1. **Analyze** — Upload images or a whole folder. A YOLOv11 model scans every photo and detects the objects in it, with no manual tagging.
-2. **Detect** — Detected objects and their counts are kept for your current session.
-3. **Search** — Filter by detected classes, describe what you want in natural language, or combine the two.
-4. **Review** — Browse results in a resizable grid with optional bounding boxes and match highlighting.
-
-## Features
-
-- 📁 Upload individual images or an entire folder (JPG, JPEG, PNG)
-- 🔍 Object detection with YOLOv11 (`ultralytics`)
-- 💬 Natural-language image search with CLIP (`open-clip-torch`)
-- 🎛️ Match "at least one" or "all" selected classes, with optional maximum counts
-- 🚫 Simple exclusions such as "without a person", enforced using YOLO detections
-- 🖼️ Adjustable grid (2–6 columns) with bounding boxes and highlighting
-- 📤 Export search results as JSON
-
-## Using the app
-
-1. Choose **Images** or **A folder** and upload your files.
-2. Click **Start Inferencing**.
-3. Under **Discover**, enter a description, select object classes, or both.
-4. Click **Find Images**.
-5. Adjust **View Options**, or download the results from **Export Options**.
-
-CLIP ranks images by similarity to your description. It does not make a strict yes/no decision, so lower-ranked results may not match. The first description search is slower because the CLIP weights have to be downloaded.
-
-Uploaded images are processed on the server running the app and are used for your current session. Avoid uploading private or sensitive photos to a public deployment.
+Search a photo collection by detected objects or a text description.
+YOLO11 detects and counts objects. OpenCLIP ranks photos by how closely they match a description.
 
 ## Run locally
 
-```bash
-git clone https://github.com/Vidhan-J28/Vantage-Vision.git
-cd Vantage-Vision
-pip install -r requirements.txt
-streamlit run app.py
+From the project root in Windows PowerShell, use Python 3.11 to set up the environment.
+Skip the first command if you already have a virtual environment in `.venv`.
+
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+python -m streamlit run app.py
 ```
 
-A GPU is used automatically for both models if PyTorch can access one. Otherwise the app runs on the CPU.
+For Conda or NVIDIA GPU setup, see [instruction.txt](instruction.txt).
+Both models use CUDA when available and otherwise run on the CPU.
+The first run may download YOLO weights. OpenCLIP loads on the first search that needs text ranking.
 
-## Configuration
+## Analyze and search
 
-Defaults are set in `configs/default.yaml`:
+1. Upload JPG, JPEG, or PNG images individually or as a folder.
+2. Click **Start Inferencing** to detect objects.
+3. Under **Discover**, choose **CLIP search** for a description such as
+   `a beach without people`, or **Object classes** to filter by class and count.
+   Switching modes clears the previous results.
+4. Click **Find Images**. Use **View Options** to inspect bounding boxes
+   or **Export Options** to download results as JSON.
 
-| Setting | Purpose |
-|---|---|
-| `model.yolo` | YOLO weights to use |
-| `model.conf_threshold` | Minimum detection confidence |
-| `clip.model`, `clip.pretrained` | OpenCLIP model and weights |
-| `clip.device` | `auto`, `cpu` or `cuda` |
-| `app.default_grid` | Default number of grid columns |
-| `app.show_boxes` | Show bounding boxes by default |
-| `app.highlight_matches` | Highlight only searched classes by default |
-| `app.search_mode` | Default class matching mode |
+The first description search builds a session index from six views per photo.
+CLIP compares the whole frame, center and four overlapping crops. Later searches
+reuse the index. Try a scene like `people beside a bus on a city street` or a
+detail like `balconies in the background`. Background prompts give local matches
+more weight. Crops can include foreground objects too.
 
-## Project structure
+Similarity scores rank results without a pass/fail cutoff. Exclusions such as
+`without people` depend on YOLO detections, so missed objects can still appear.
 
-```
-.
-├── app.py               # Streamlit UI and search logic
-├── configs/
-│   └── default.yaml     # App and model settings
-├── src/
-│   ├── inference.py     # YOLOv11 wrapper
-│   ├── clip_search.py   # CLIP embeddings and similarity
-│   ├── utils.py         # Metadata helpers
-│   └── config.py        # Config loader
-├── requirements.txt     # Python dependencies
-└── packages.txt         # System packages for Streamlit Cloud
-```
+Uploads are processed on the server running Streamlit. The app keeps analysis
+results in the current session. Exported image paths refer to temporary files.
+
+## Inference settings
+
+Edit [configs/default.yaml](configs/default.yaml) before launching the app.
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `model.yolo` | `yolo11n.pt` | YOLO weights |
+| `model.conf_threshold` | `0.65` | Minimum confidence for detections |
+| `clip.model` | `ViT-B-32` | OpenCLIP architecture |
+| `clip.pretrained` | `laion2b_s34b_b79k` | Pretrained weights |
+| `clip.device` | `auto` | Device selection, also accepts `cpu` or `cuda` |

@@ -2,7 +2,7 @@ import yaml
 
 
 def load_config(config_path="configs/default.yaml"):
-    with open(config_path, 'r') as f:
+    with open(config_path, "r") as f:
         config = yaml.safe_load(f)
 
     return config
