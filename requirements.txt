@@ -9,7 +9,8 @@ torchvision @ https://download-r2.pytorch.org/whl/cpu/torchvision-0.29.1%2Bcpu-c
 torch ; sys_platform != "linux" or platform_machine != "x86_64" or python_version != "3.14"
 torchvision ; sys_platform != "linux" or platform_machine != "x86_64" or python_version != "3.14"
 
-streamlit
+streamlit>=1.69
 pyyaml
 pillow
+pillow-heif
 open-clip-torch

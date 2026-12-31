@@ -1,21 +1,32 @@
 import base64
+import hashlib
 import html
 import io
 import json
+from importlib.util import find_spec
+from functools import partial
+import os
+import secrets
 import tempfile
 from pathlib import Path
 
 import streamlit as st
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFont
 from ultralytics.utils import ASSETS
 
-from src.clip_search import (
-    CLIPEmbedder,
-    remove_negated_classes,
-)
+from src.clip_search import CLIPEmbedder
 from src.config import load_config
-from src.inference import YOLOv11Inference
+from src.evidence import match_notice
+from src.exports import original_photos, photo_name, result_json
+from src.hybrid import parse_rules, prioritize_counts, requested_objects
+from src.inference import YOLOv11Inference, coco_labels
+from src.library import PhotoIndex, detect_changes, prepare_uploads
+from src.local_store import check_pending, index_path, read_index, save_index, scan_folder
+from src.photos import PHOTO_TYPES, open_photo
+from src.progress import photo_progress
 from src.utils import get_class_freq, matches_classes
+from src.verification import check_first, verdict_message
+from src.vlm import FOLDER as VERIFIER_FOLDER, Verifier
 
 try:
     APP_CONFIG = load_config()
@@ -34,21 +45,43 @@ CLIP_CONFIG = APP_CONFIG.get("clip", {})
 CLIP_MODEL = CLIP_CONFIG.get("model", "ViT-B-32")
 CLIP_PRETRAINED = CLIP_CONFIG.get("pretrained", "laion2b_s34b_b79k")
 CLIP_DEVICE = CLIP_CONFIG.get("device", "auto")
+RESULT_BATCH_SIZE = 20
+UPLOAD_TYPES = [suffix[1:] for suffix in PHOTO_TYPES]
+DETECTION_SETTINGS = (MODEL_DEFAULT, CONF_THRESHOLD)
+INDEX_SETTINGS = (CLIP_MODEL, CLIP_PRETRAINED, CLIP_DEVICE, "five-views-72-v1")
 
 
-@st.cache_resource(show_spinner=False)
-def get_clip_embedder(model_name, pretrained, device):
+@st.cache_resource(
+    show_spinner="Loading the search model… The first search can take a while. Your search will start automatically.",
+    show_time=True,
+)
+def get_five_view_embedder(model_name, pretrained, device):
     return CLIPEmbedder(model_name=model_name, pretrained=pretrained, device=device)
 
 
-@st.cache_data
-def load_image(path):
+@st.cache_resource(show_spinner=False)
+def get_verifier(device):
+    return Verifier(device)
+
+
+@st.cache_data(scope="session", max_entries=100)
+def load_image(path, content_key=None):
     # Keep display coordinates aligned with the orientation used for detection.
-    with Image.open(path) as source:
-        img = ImageOps.exif_transpose(source)
-        original_size = img.size
-        img.thumbnail((900, 900))
-        return img, original_size
+    img = open_photo(path)
+    original_size = img.size
+    img.thumbnail((900, 900))
+    return img, original_size
+
+
+def preview_image(path):
+    key = None
+    if local_path:
+        resolved = Path(path).resolve(strict=True)
+        if not resolved.is_relative_to(local_folder):
+            raise ValueError("Photo moved outside the library.")
+        stat = resolved.stat()
+        key = (stat.st_size, stat.st_mtime_ns)
+    return load_image(path, key)
 
 
 ASSET_DIR = Path(__file__).resolve().parent / "assets"
@@ -84,6 +117,8 @@ def init_session_state():
         "freq_classes": {},
         "search_param": {"mode": SEARCH_MODE_DEFAULT, "selected_ones": [], "maxcnt": {}},
         "results": [],
+        "visible_results": RESULT_BATCH_SIZE,
+        "search_number": 0,
         "show_boxes": SHOW_BOXES_DEFAULT,
         "grid": GRID_DEFAULT,
         "highlight_matches": HIGHLIGHT_DEFAULT,
@@ -97,6 +132,26 @@ def init_session_state():
 init_session_state()
 
 st.set_page_config(page_title="Vantage Vision", page_icon="✨", layout="wide")
+local_folder = os.environ.get("VV_LOCAL_FOLDER")
+local_code = os.environ.get("VV_LOCAL_CODE")
+local_path = None
+if local_folder:
+    if not local_code or st.get_option("server.address") != "127.0.0.1":
+        st.error("Use the local library launcher on this computer.")
+        st.stop()
+    if not st.session_state.get("local_access"):
+        st.title("Open local library")
+        with st.form("unlock", clear_on_submit=True):
+            code = st.text_input("Library code from the launch terminal", type="password")
+            if st.form_submit_button("Unlock"):
+                if secrets.compare_digest(code.encode(), local_code.encode()):
+                    st.session_state.local_access = True
+                    st.rerun()
+                else:
+                    st.error("Incorrect library code.")
+        st.stop()
+    local_folder = Path(local_folder)
+    local_path = index_path(local_folder)
 CARDS = [
     (
         "Analyze",
@@ -106,7 +161,7 @@ CARDS = [
         "Detect",
         "Detected objects and their counts are kept for your current session, ready to search right away.",
     ),
-    ("Search", "Describe a scene or search by detected object classes."),
+    ("Search", "Describe a scene, choose a reference photo or search by detected objects."),
     (
         "Review",
         "Browse results in a resizable grid with optional bounding boxes and highlighted matches.",
@@ -170,7 +225,7 @@ story = (
 st.html(
     '<div class="intro">'
     '<div class="hero"><div class="hero-title">Vantage Vision</div>'
-    '<div class="hero-sub">Search your photos by scene or object.</div></div>'
+    '<div class="hero-sub">Search by description, object or similar photo.</div></div>'
     '<a class="down-arrow" href="#story" target="_self" aria-label="Scroll down"></a>'
     "</div>"
     f'<div id="story"></div>{story}'
@@ -246,38 +301,105 @@ def section_title(step, title):
     )
 
 
+def scroll_to_results(panel, card_count=0):
+    # Streamlit streams cards one by one. Start as soon as the gallery has
+    # space to scroll, without waiting for the entire page of photos.
+    st.html(
+        f"<script>/* search {st.session_state.search_number} */"
+        f"(() => {{ const panel = '.st-key-{panel}'; const expected = {card_count};"
+        """
+        const deadline = performance.now() + 3000;
+        function jump() {
+            const section = document.querySelector(panel);
+            const heading = section?.querySelector('#step-03');
+            const growing = section && section.offsetHeight < window.innerHeight &&
+                section.querySelectorAll('.image-card').length < expected;
+            if ((!heading || growing) && performance.now() < deadline) {
+                requestAnimationFrame(jump);
+                return;
+            }
+            heading?.scrollIntoView({block: 'start'});
+        }
+        requestAnimationFrame(jump);
+        })();</script>
+        """,
+        unsafe_allow_javascript=True,
+    )
+
+
 with st.container(key="library"):
     section_title("01", "Image library")
-    upload_mode = st.radio(
-        "Upload", ("Images", "A folder"), horizontal=True, label_visibility="collapsed"
-    )
-    files = st.file_uploader(
-        "Choose your images",
-        type=["jpg", "jpeg", "png"],
-        accept_multiple_files=True if upload_mode == "Images" else "directory",
-    )
-
-    if st.button("Start Inferencing"):
-        if files:
+    if local_path:
+        st.text(str(local_folder))
+        st.caption("Scan this folder and its subfolders. Detections and search vectors are saved on this computer.")
+        if local_path.exists():
+            with st.expander("Manage saved index"):
+                st.text(str(local_path))
+                st.caption("Deleting the index leaves your original photos untouched.")
+                if st.button("Delete saved index"):
+                    local_path.unlink(missing_ok=True)
+                    load_image.clear()
+                    for key in ("metadata", "results", "photo_keys", "photo_index",
+                                "unique_classes", "freq_classes", "detection_settings", "search_param"):
+                        st.session_state.pop(key, None)
+                    st.rerun()
+        analyze = st.button("Open or refresh library")
+    else:
+        upload_mode = st.radio(
+            "Upload", ("Images", "A folder"), horizontal=True, label_visibility="collapsed"
+        )
+        if upload_mode == "A folder":
+            script = (ASSET_DIR / "folder_upload.js").read_text(encoding="utf-8")
+            script = script.replace("PHOTO_EXTENSIONS", json.dumps(list(PHOTO_TYPES)))
+            st.html(f"<script>{script}</script>", unsafe_allow_javascript=True)
+        files = st.file_uploader(
+            "Choose your images",
+            type=UPLOAD_TYPES,
+            accept_multiple_files=True if upload_mode == "Images" else "directory",
+        )
+        st.caption("Keep all photos you want to search selected. Unchanged photos reuse this session’s analysis.")
+        analyze = st.button("Start Inferencing")
+    if analyze:
+        if local_path or files:
             try:
-                with st.spinner("Detecting objects..."):
+                if local_path:
+                    tmp = None
+                    entries = scan_folder(local_folder, photo_progress)
+                    previous, cached = read_index(local_path, DETECTION_SETTINGS, INDEX_SETTINGS)
+                else:
                     tmp = tempfile.TemporaryDirectory()
-                    for i, file in enumerate(files):
-                        name = Path(file.name)
-                        target = Path(tmp.name) / f"{i}_{name.stem}{name.suffix.lower()}"
-                        target.write_bytes(file.getvalue())
+                    with photo_progress("Checking file contents", len(files)) as progress:
+                        entries = prepare_uploads(files, Path(tmp.name), progress)
+                    previous = {}
+                    if st.session_state.get("detection_settings") == DETECTION_SETTINGS:
+                        previous = dict(zip(st.session_state.photo_keys, st.session_state.metadata))
+                    cached = st.session_state.get("photo_index", PhotoIndex(INDEX_SETTINGS))
 
-                    all_data = YOLOv11Inference(MODEL_DEFAULT).analyze_dir(tmp.name)
+                def make_detector():
+                    with st.spinner("Loading the detector..."):
+                        return YOLOv11Inference(MODEL_DEFAULT)
 
-                    st.session_state.upload_dir = tmp
-                    st.session_state.metadata = all_data
-                    st.session_state.pop("clip_index", None)
-                    st.session_state.results = []
-                    st.session_state.unique_classes, st.session_state.freq_classes = get_class_freq(
-                        all_data
+                keys, all_data, checked = detect_changes(entries, previous, make_detector, photo_progress)
+                retained = cached.retain(keys, INDEX_SETTINGS)
+                classes, frequencies = get_class_freq(all_data)
+                if local_path and all_data and (checked or set(keys) != set(previous)):
+                    save_index(local_path, DETECTION_SETTINGS, keys, all_data, retained)
+                st.session_state.update(
+                    upload_dir=tmp, metadata=all_data, photo_keys=keys, photo_index=retained,
+                    detection_settings=DETECTION_SETTINGS, results=[], empty_message="",
+                    unique_classes=classes, freq_classes=frequencies,
+                )
+                st.session_state.pop("clip_index", None)
+                if not all_data:
+                    st.warning("No images could be analyzed. Try another upload.")
+                else:
+                    st.caption(
+                        f"{checked:,} unique files sent to the detector · "
+                        f"{len(keys) - len(set(keys)):,} duplicate copies · "
+                        f"{len(set(keys) & previous.keys()):,} reused"
                     )
-                    if not all_data:
-                        st.warning("No images could be analyzed. Try another upload.")
+                    if len(keys) < len(entries):
+                        st.warning(f"Skipped {len(entries) - len(keys):,} unreadable files.")
             except Exception as e:
                 st.error(f"Error occurred: {e}")
         else:
@@ -286,12 +408,30 @@ with st.container(key="library"):
 
 def clear_search_results():
     st.session_state.results = []
+    st.session_state.empty_message = ""
 
 
+def show_more_results():
+    st.session_state.visible_results += RESULT_BATCH_SIZE
+
+
+def set_photo_selection(keys, selected):
+    for key in keys:
+        st.session_state[key] = selected
+
+
+jump_to_results = False
 if st.session_state.metadata:
     with st.container(key="discover"):
         section_title("02", "Discover")
         metadata = st.session_state.metadata
+        # Older sessions predate content keys. Rebuild their index on first use.
+        if "photo_keys" not in st.session_state:
+            st.session_state.photo_keys = [
+                hashlib.sha256(Path(item["image_path"]).read_bytes()).digest()
+                for item in metadata
+            ]
+            st.session_state.pop("clip_index", None)
         st.markdown(
             f'<div class="summary"><span><b>{len(metadata)}</b> Images analyzed</span>'
             f"<span><b>{sum(item['total_obj'] for item in metadata)}</b> Objects detected</span>"
@@ -300,7 +440,7 @@ if st.session_state.metadata:
         )
         search_type = st.radio(
             "Search by",
-            ("CLIP search", "Object classes"),
+            ("CLIP search", "Object classes", "Similar photos"),
             horizontal=True,
             label_visibility="collapsed",
             on_change=clear_search_results,
@@ -308,24 +448,106 @@ if st.session_state.metadata:
         params = st.session_state.search_param
         semantic_query = clip_query = ""
         excluded_classes = []
+        active_rules = []
+        preferred_counts = []
+        verify_description = False
+        visual = search_type == "Similar photos"
+        reference_key = reference_bytes = None
+        hide_copies = False
         if search_type == "CLIP search":
             params["selected_ones"] = []
             semantic_query = st.text_input(
                 "Image description",
-                placeholder="Describe a scene or background, e.g. balconies above a blue bus",
+                placeholder="Try a beach at sunset with two people and no cars",
                 label_visibility="collapsed",
-                help="CLIP compares the full scene and close-ups. Mention the background to give details more weight. Object exclusions use YOLO detections.",
+                on_change=clear_search_results,
+                help="Try 'more than 5 people', 'at least 3 dogs' or 'with a bus'. 'No cars' excludes detected cars.",
             )
-            clip_query, excluded_classes = remove_negated_classes(
-                semantic_query.strip(), st.session_state.unique_classes
-            )
-            total_images = len(st.session_state.metadata)
-            max_results = total_images
-            if clip_query and total_images > 1:
-                max_results = st.slider(
-                    "Maximum ranked results", 1, total_images, min(100, total_images)
+            labels = set(st.session_state.unique_classes)
+            if MODEL_DEFAULT == "yolo11n.pt":
+                labels.update(coco_labels())
+            clip_query, excluded_classes, rules = parse_rules(semantic_query, labels)
+            if rules:
+                strict = st.checkbox(
+                    "Require detected objects and counts",
+                    value=False,
+                    on_change=clear_search_results,
+                    help="Keep only photos that meet every listed rule. CLIP still ranks the matches.",
                 )
+                if strict:
+                    active_rules = rules
+                counts = [r for r in rules if r.explicit_count]
+                if counts and not strict and st.checkbox(
+                    "Show matching counts first", value=True, on_change=clear_search_results,
+                    help="Keep other photos below the count matches. Turn off for similarity order.",
+                ):
+                    preferred_counts = counts
+                st.caption(("Required detections · " if strict else "Recognized rules · ")
+                           + " · ".join(map(str, rules)))
+                if strict or preferred_counts:
+                    st.caption("Counts cover the entire photo. The detector can miss objects.")
+            if excluded_classes:
+                excluded_names = ", ".join("people" if label == "person" else label for label in excluded_classes)
+                st.caption(f"Hide photos where the detector found {excluded_names}. It can miss small or partly hidden objects.")
+            if ((clip_query or not excluded_classes) and (VERIFIER_FOLDER / "model.safetensors").is_file()
+                    and find_spec("transformers") is not None):
+                verify_description = st.checkbox(
+                    "Show a match rating for the first photo",
+                    value=False, on_change=clear_search_results,
+                    help="Experimental. A second AI model checks your description against the first "
+                         "photo. Loading it for the first time may take a while.",
+                )
+                st.caption("Only the first photo gets a rating. The order stays the same, "
+                           "and a better match may appear below it.")
 
+        elif visual:
+            params["selected_ones"] = []
+            st.caption("Find similar subjects and scenes. This search doesn’t verify anyone’s identity.")
+            source = st.radio(
+                "Reference photo", ("Upload a reference", "Choose from library"),
+                horizontal=True, on_change=clear_search_results,
+            )
+            try:
+                if source == "Upload a reference":
+                    upload = st.file_uploader(
+                        "Choose a reference photo", type=UPLOAD_TYPES,
+                        key="visual_upload", on_change=clear_search_results,
+                    )
+                    if upload is not None:
+                        reference_bytes = upload.getvalue()
+                else:
+                    def reference_name(i):
+                        path = Path(metadata[i]["image_path"])
+                        name = path.relative_to(local_folder) if local_path else photo_name(path, False)
+                        return f"{i + 1} · {name}"
+
+                    choice = st.selectbox(
+                        "Reference from your library", range(len(metadata)), index=None,
+                        format_func=reference_name, placeholder="Search filenames",
+                        on_change=clear_search_results,
+                    )
+                    if choice is not None:
+                        photo = Path(metadata[choice]["image_path"]).resolve(strict=True)
+                        if local_path and not photo.is_relative_to(local_folder):
+                            raise ValueError("Photo moved outside the library.")
+                        reference_bytes = photo.read_bytes()
+                if reference_bytes is not None:
+                    with Image.open(io.BytesIO(reference_bytes)) as original:
+                        preview = CLIPEmbedder.prepare_image(original)
+                    preview.thumbnail((320, 240))
+                    st.image(preview, caption="Reference photo")
+                    digest = hashlib.sha256(reference_bytes).digest()
+                    if source == "Choose from library":
+                        known = st.session_state.photo_keys[choice]
+                        if isinstance(known, bytes) and known != digest:
+                            raise ValueError("Photo changed since the last scan.")
+                        digest = known
+                    reference_key = digest
+            except (OSError, ValueError, Image.DecompressionBombError):
+                st.error("Unable to use this photo. Choose another image or refresh your library.")
+            hide_copies = st.checkbox(
+                "Hide the reference and exact copies", value=True, on_change=clear_search_results
+            )
         else:
             selected = st.multiselect(
                 "Detected classes",
@@ -361,7 +583,9 @@ if st.session_state.metadata:
                             )
 
         if st.button("Find Images", type="primary"):
-            if not semantic_query.strip() and not st.session_state.search_param["selected_ones"]:
+            if visual and reference_key is None:
+                st.warning("Choose a reference photo first.")
+            elif not visual and not semantic_query.strip() and not params["selected_ones"]:
                 st.warning(
                     "Enter a description."
                     if search_type == "CLIP search"
@@ -370,28 +594,38 @@ if st.session_state.metadata:
             else:
                 try:
                     clip_scores = None
-                    if excluded_classes:
-                        st.info(
-                            "Excluding images with detected: "
-                            + ", ".join(excluded_classes)
-                            + (f". CLIP will search for: {clip_query}" if clip_query else ".")
+                    if clip_query or visual:
+                        if local_path and not local_folder.is_dir():
+                            raise ValueError("Reconnect the photo folder and refresh the library.")
+                        clip_embedder = get_five_view_embedder(
+                            CLIP_MODEL, CLIP_PRETRAINED, CLIP_DEVICE
                         )
+                        keys = st.session_state.photo_keys
+                        cached = st.session_state.get("photo_index", PhotoIndex(INDEX_SETTINGS))
+                        index = cached.retain(keys, INDEX_SETTINGS)
+                        if local_path and len(index.keys) < len(set(keys)):
+                            check_pending(local_folder, keys, metadata, index)
+                        updated = index.extend(keys, metadata, clip_embedder, photo_progress)
+                        if local_path and updated is not index:
+                            save_index(local_path, DETECTION_SETTINGS, keys, metadata, updated)
+                        st.session_state.photo_index = updated
+                        with st.spinner(f"Searching {len(metadata):,} indexed photos..."):
+                            if visual:
+                                def encode_external():
+                                    with Image.open(io.BytesIO(reference_bytes)) as source_image:
+                                        return clip_embedder.encode_reference(source_image)
 
-                    if clip_query:
-                        with st.spinner("Comparing your prompt with scenes and image details..."):
-                            clip_embedder = get_clip_embedder(
-                                CLIP_MODEL, CLIP_PRETRAINED, CLIP_DEVICE
-                            )
-                            if "clip_index" not in st.session_state:
-                                paths = [item["image_path"] for item in metadata]
-                                st.session_state.clip_index = clip_embedder.encode_images(paths)
-                            clip_scores = clip_embedder.search(
-                                st.session_state.clip_index, clip_query
-                            )
+                                clip_scores = updated.similar(keys, reference_key, encode_external)
+                            else:
+                                clip_scores = updated.search(keys, clip_embedder, clip_query)
 
                     result = []
                     for image_id, item in enumerate(metadata):
+                        if hide_copies and keys[image_id] == reference_key:
+                            continue
                         if not matches_classes(item["class_counts"], params, excluded_classes):
+                            continue
+                        if active_rules and not all(rule.matches(item["class_counts"]) for rule in active_rules):
                             continue
                         if clip_scores is not None:
                             item = {**item, "_clip_score": clip_scores[image_id]}
@@ -399,10 +633,39 @@ if st.session_state.metadata:
 
                     if clip_scores is not None:
                         result.sort(key=lambda item: item["_clip_score"], reverse=True)
-                        result = result[:max_results]
+                    st.session_state.count_matches = None
+                    if preferred_counts:
+                        result, st.session_state.count_matches = prioritize_counts(result, preferred_counts)
+                    st.session_state.match_notice = ""
+                    st.session_state.verdict = ""
+                    if clip_query and st.session_state.count_matches != 0:
+                        objects = requested_objects(clip_query, labels, rules)
+                        st.session_state.match_notice = match_notice(result, objects, preview_image)
+                        if verify_description and result:
+                            try:
+                                root = local_folder if local_path else Path(st.session_state.upload_dir.name).resolve()
+                                first_key = next(key for key, row in zip(keys, metadata, strict=True)
+                                                 if row["image_path"] == result[0]["image_path"])
+                                with st.spinner("Rating the first photo… The first check can take a while.", show_time=True):
+                                    st.session_state.verdict = check_first(
+                                        semantic_query.strip(), result[0], root, first_key,
+                                        partial(get_verifier, clip_embedder.device),
+                                    )
+                            except Exception:
+                                # Optional dependencies or insufficient VRAM must never hide results.
+                                st.session_state.verdict = "unavailable"
                     st.session_state.results = result
+                    st.session_state.search_number += 1
+                    st.session_state.visible_results = RESULT_BATCH_SIZE
+                    jump_to_results = True
+                    st.session_state.empty_message = ""
                     if not result:
-                        st.info("No images matched. Try adjusting your search.")
+                        st.session_state.empty_message = (
+                            "Only exact copies were found. Uncheck the copy filter to include them."
+                            if hide_copies else
+                            "No photos met all detection rules. Turn off the strict filter to see visual matches."
+                            if active_rules else "No images matched. Try adjusting your search."
+                        )
                 except Exception as e:
                     st.error(f"Search failed: {e}")
 
@@ -410,7 +673,7 @@ else:
     with st.container(key="preview"):
         section_title("02", "Discover")
         st.markdown(
-            '<p class="waiting">Analyze your images to search by description or object class.</p>',
+            '<p class="waiting">Analyze your images to search by description, object or reference photo.</p>',
             unsafe_allow_html=True,
         )
 
@@ -418,7 +681,30 @@ if st.session_state.results:
     with st.container(key="gallery"):
         results = st.session_state.results
         section_title("03", "Search results")
-        st.caption(f"{len(results)} of {len(metadata)} images · {search_type}")
+        shown = min(st.session_state.visible_results, len(results))
+        if jump_to_results:
+            scroll_to_results("gallery", shown)
+        st.caption(f"Showing {shown:,} of {len(results):,} results · {search_type}")
+        if excluded_classes and not clip_query:
+            st.caption("Shown in library order. The detector can miss people or objects, so check the photos before downloading.")
+        notice = st.session_state.get("match_notice", "")
+        message = verdict_message(st.session_state.get("verdict"), bool(notice))
+        if message:
+            st.info(message)
+            if notice:
+                st.caption(notice)
+        elif notice:
+            st.info(notice)
+        elif clip_query and not preferred_counts:
+            st.caption("Sorted by visual similarity. If the first photo misses a detail, check the next few.")
+        if preferred_counts:
+            matches = st.session_state.count_matches
+            if matches:
+                st.caption(f"Photos matching detected counts appear first ({matches:,} of {len(results):,}). "
+                           "Each group is ordered by visual similarity.")
+            else:
+                st.info("No photos met the requested counts according to the detector. "
+                        "Here are the closest visual matches.")
 
         with st.expander("View Options", expanded=False):
             cols = st.columns(3)
@@ -439,13 +725,41 @@ if st.session_state.results:
                     disabled=not params["selected_ones"],
                 )
 
+        selection_keys = [f"pick_{st.session_state.search_number}_{i}" for i in range(shown)]
+        selected = [Path(row["image_path"]) for key, row in zip(selection_keys, results)
+                    if st.session_state.get(key, False)]
+        is_local = local_path is not None
+        pick, clear, download = st.columns([1, 1, 2])
+        pick.button("Select shown", on_click=set_photo_selection, args=(selection_keys, True))
+        clear.button("Clear selection", on_click=set_photo_selection,
+                     args=(selection_keys, False), disabled=not selected)
+        if selected:
+            root = local_folder if is_local else Path(st.session_state.upload_dir.name).resolve()
+            single = len(selected) == 1
+            download.download_button(
+                "Download original" if single else f"Download {len(selected):,} originals (ZIP)",
+                data=partial(original_photos, tuple(selected), root, is_local),
+                file_name=photo_name(selected[0], is_local) if single else "vantage-photos.zip",
+                mime=PHOTO_TYPES[selected[0].suffix.lower()]
+                if single else "application/zip",
+                on_click="ignore",
+            )
+            st.caption("Original files include embedded metadata such as location, without drawn boxes.")
+        else:
+            download.caption("Select photos below to download the originals.")
+
         grid_cols = st.columns(st.session_state.grid)
         col_index = 0
 
-        for res in results:
+        for choice_key, res in zip(selection_keys, results):
             with grid_cols[col_index]:
                 try:
-                    img, original_size = load_image(res["image_path"])
+                    photo = Path(res["image_path"])
+                    if local_path:
+                        name = str(photo.resolve().relative_to(local_folder))
+                    else:
+                        name = photo_name(photo, False)
+                    img, original_size = preview_image(res["image_path"])
                     img = img.copy().convert("RGBA")
 
                     scale_x = img.width / original_size[0]
@@ -508,6 +822,8 @@ if st.session_state.results:
                         for k, v in res["class_counts"].items()
                         if k in st.session_state.search_param["selected_ones"]
                     ]
+                    for label in dict.fromkeys(rule.label for rule in active_rules or preferred_counts):
+                        data_items.append(f"{label} detected: {res['class_counts'].get(label, 0)}")
                     if "_clip_score" in res:
                         data_items.append(f"Similarity {res['_clip_score']:.3f}")
 
@@ -519,33 +835,46 @@ if st.session_state.results:
                         f"""
                         <div class="image-card">
                         <div class="image-container">
-                            <img alt="{html.escape(Path(res["image_path"]).name.split("_", 1)[-1])}" src="data:image/png;base64,{img_b64}">
+                            <img alt="{html.escape(name)}" src="data:image/png;base64,{img_b64}">
                         </div>
                         <div class="meta-overlay">
-                            <strong>{html.escape(Path(res["image_path"]).name.split("_", 1)[-1])}</strong>
+                            <strong>{html.escape(name)}</strong>
                             {", ".join(data_items) if data_items else "Image match"}
                         </div>
                         </div>
                         """,
                         unsafe_allow_html=True,
                     )
+                    st.checkbox("Select", key=choice_key)
 
                 except Exception as e:
                     st.error(f"Error displaying {res['image_path']} : {str(e)}")
 
             col_index = (col_index + 1) % st.session_state.grid
 
-        with st.expander("Export Options"):
+        if shown < len(results):
+            next_count = min(RESULT_BATCH_SIZE, len(results) - shown)
+            st.button(f"Show {next_count} more ↓", on_click=show_more_results, key="show_more")
+
+        with st.expander("Advanced · Export analysis"):
+            st.caption(f"Filenames and analysis for all {len(results):,} results, including hidden rows. No photos.")
             st.download_button(
-                label="Download Results (JSON)",
-                data=json.dumps(results, indent=2),
+                label="Download analysis (JSON)",
+                data=partial(result_json, results, is_local),
                 file_name="search_results.json",
                 mime="application/json",
+                on_click="ignore",
             )
 else:
     with st.container(key="results_preview"):
         section_title("03", "Search results")
-        st.markdown(
-            '<p class="waiting">Matching images will appear here after you run a search.</p>',
-            unsafe_allow_html=True,
-        )
+        if st.session_state.metadata and st.session_state.get("empty_message"):
+            st.info(st.session_state.empty_message)
+        else:
+            st.markdown(
+                '<p class="waiting">Matching images will appear here after you run a search.</p>',
+                unsafe_allow_html=True,
+            )
+
+        if jump_to_results:
+            scroll_to_results("results_preview")

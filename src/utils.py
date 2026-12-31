@@ -11,7 +11,7 @@ def get_class_freq(data):
 
 
 def matches_classes(counts, params, excluded):
-    if any(label in counts for label in excluded):
+    if any(counts.get(label, 0) > 0 for label in excluded):
         return False
     if not params["selected_ones"]:
         return True

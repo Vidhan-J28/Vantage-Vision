@@ -7,9 +7,6 @@ clip:
   pretrained: "laion2b_s34b_b79k"
   device: "auto"
 
-data:
-  img_ext : [".png" , ".jpeg" , ".HEIC" , ".jpg"]
-
 app:
   default_grid: 4
   show_boxes: false
